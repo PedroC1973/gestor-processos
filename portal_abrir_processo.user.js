@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Portal UON: abrir e aceitar processos a partir da folha
 // @namespace    gestao-processos
-// @version      3.0
+// @version      3.1
 // @description  (1) Na pesquisa aberta pelos links da folha, abre logo o processo. (2) Quando a folha confirma uma peritagem (azul), aceita o processo em "Por Confirmar": Aceitar, data e hora, "Perito" e Actualizar. (3) "Ir buscar ao portal": lê "Por Confirmar" e as fichas dos processos novos e manda-os à folha (só leitura). (4) Nos links da folha para o PORTAL principal, abre logo a ficha do processo. (5) "Enviar pelo portal": faz a carta (marcação ou pedido de elementos) a partir do modelo, carrega-a no processo e envia-a por e-mail ao segurado. Se faltar algum dado ou houver dúvida, PARA e diz o que fazer à mão.
 // @match        https://sinistros.uon.pt/Portal/*
 // @run-at       document-idle
@@ -65,6 +65,12 @@
     }
     iniciarPainel();
     iniciarRecolha();
+    iniciarCartas();
+    return;
+  }
+
+  // ------------------------------------------------------------ PORTAL principal (MasterBase): é aqui que a folha abre o envio das cartas
+  if (window.top === window && /\/MasterBase\.aspx$/i.test(path)) {
     iniciarCartas();
     return;
   }
@@ -241,6 +247,12 @@
     function hojeTxt() { var h = new Date(); return p2(h.getDate()) + '/' + p2(h.getMonth() + 1) + '/' + h.getFullYear(); }
     function dataPt(s) { var m = /(\d{4})-(\d{2})-(\d{2})/.exec(s || ''); return m ? m[3] + '/' + m[2] + '/' + m[1] : ''; }
     function emailOk(e) { return /^[^\s@,;]+@[^\s@,;]+\.[a-z]{2,}$/i.test(e || ''); }
+    // "a@x.pt; b@y.com" -> ['a@x.pt', 'b@y.com'] (até 3); null se algum não for válido
+    function emails(s) {
+      var l = String(s || '').split(/[;,\s]+/).filter(Boolean);
+      if (!l.length || l.length > 3 || !l.every(emailOk)) return null;
+      return l;
+    }
     function linhasGrelha(d) { return Array.prototype.slice.call(d.querySelectorAll('tr.rgRow, tr.rgAltRow')); }
     // linha da lista de documentos: id, nome, subcategoria, data
     function docDaLinha(tr) {
@@ -282,7 +294,8 @@
             var v = td.querySelector('span'); return txt(v || td);
           };
           return {
-            seguradora: txt(d.querySelector('span[id$="lblfacturacaoOutraObjContactoDESC"]')),
+            // nome completo da seguradora: "Outra faturação" (quando faturado a outra entidade), senão "Cliente Entidade"
+            seguradora: txt(d.querySelector('span[id$="lblfacturacaoOutraObjContactoDESC"]')) || txt(d.querySelector('span[id$="lblcliObjContactoObjDESC"]')),
             refSeguradora: campo('diccliRefProcesso'),
             segurado: campo('dicSeguradoNome'),
             email: campo('dicSeguradoEmail'),
@@ -371,6 +384,11 @@
         try { w = f.widthOfTextAtSize(t, s); } catch (e) { erros.push('carácter que o PDF não aceita em "' + t + '"'); return; }
         // texto comprido: diminui a letra até 7,5; se mesmo assim não couber, pára
         while (max && w > max && s > 7.5) { s = Math.max(7.5, s - 0.25); w = f.widthOfTextAtSize(t, s); }
+        // moradas: vai o que houver, mesmo cortado
+        if (max && w > max && o.cortar) {
+          while (t.length > 1 && f.widthOfTextAtSize(t + '…', s) > max) t = t.slice(0, -1);
+          t = t.replace(/[\s,]+$/, '') + '…'; w = f.widthOfTextAtSize(t, s);
+        }
         if (max && w > max) erros.push('não cabe na carta: "' + t + '"');
         pg.drawText(t, { x: x, y: y, size: s, font: f, color: o.cor || PRETO });
       }
@@ -379,9 +397,9 @@
       escreve(p2(h.getDate()) + ' de ' + MESES[h.getMonth()] + ' de ' + h.getFullYear(), 144, 699.2, 150);
       escreve('A/C Exmo.(a) Sr.(a)', MORADA, 699.2, 225);
       escreve(d.destinatario, MORADA, 684.3, 225);
-      escreve(d.morada, MORADA, 669.4, 225);
-      escreve(d.cp, MORADA, 654.5, 52);
-      escreve(d.localidade, 369, 654.5, 170);
+      escreve(d.morada, MORADA, 669.4, 225, { cortar: true });
+      escreve(d.cp, MORADA, 654.5, 52, { cortar: true });
+      escreve(d.localidade, 369, 654.5, 170, { cortar: true });
       escreve(marc ? '1ª Carta Marcação de Peritagem' : 'Pedido de Elementos', COL1, 601.5, 220);
       escreve(d.processo, COL1, 588.7, 135);
       escreve(d.seguradora, COL1, 576.0, 220);
@@ -390,7 +408,7 @@
       escreve(d.dataSinistro, COL2, 549.4, 140);
       escreve(d.dataVistoria, COL2, 536.6, 140);
       escreve(d.segurado, COL1, 518.2, 370);
-      escreve(d.localVistoria, COL1, 505.4, 370);
+      escreve(d.localVistoria, COL1, 505.4, 370, { cortar: true });
       escreve('Segurado', 278.5, 492.7, 52, { bold: true, cor: AZUL });
       escreve('Por e-mail', COL2, 492.7, 140);
       function paragrafo(t, y) {
@@ -405,7 +423,7 @@
       if (marc) {
         var y = 449.6;
         escreve('Exmo.(a) Sr.(a)', 67.3, y); y -= 13.5;
-        y = paragrafo('Na qualidade de peritos nomeados pela ' + d.seguradora + ' para regularizar o sinistro ocorrido no vosso local seguro, localizado na ' + d.localVistoria + ', e em virtude de não termos possibilidade de contactar v. exa., vimos por este meio solicitar que entre em contacto para as nossas instalações a fim de podermos marcar a respectiva peritagem.', y);
+        y = paragrafo('Na qualidade de peritos nomeados pela ' + d.seguradora + ' para regularizar o sinistro ocorrido no vosso local seguro' + (d.localVistoria ? ', localizado na ' + d.localVistoria : '') + ', e em virtude de não termos possibilidade de contactar v. exa., vimos por este meio solicitar que entre em contacto para as nossas instalações a fim de podermos marcar a respectiva peritagem.', y);
         y -= 10.5;
         y = paragrafo('Para o efeito poderá ligar para o telemóvel do perito nomeado (' + d.telemovel + ', ' + d.perito + ').', y);
         y -= 10.5;
@@ -547,24 +565,24 @@
         // dados todos, ou pára
         var falta = [];
         if (!fi.segurado) falta.push('nome do segurado');
-        if (!fi.seguradora) falta.push('seguradora (Outra faturação)');
+        if (!fi.seguradora) falta.push('seguradora (Outra faturação / Cliente Entidade)');
         if (!fi.refSeguradora) falta.push('refª da seguradora');
         if (!fi.apolice) falta.push('apólice');
         if (!fi.dataSinistro) falta.push('data do sinistro');
         if (it.tipo === 'elem' && !fi.dataVistoria) falta.push('data da peritagem');
-        if (!/^\d{4}-\d{3}$/.test(fi.cp)) falta.push('código postal');
-        if (!fi.localidade) falta.push('localidade');
         if (!cfg.perito) falta.push('nome do perito (Config)');
         if (it.tipo === 'marc' && !cfg.telemovel) falta.push('telemóvel do perito (Config)');
+        var lista = emails(email);
         if (!email) falta.push('e-mail do segurado');
-        else if (!emailOk(email)) falta.push('e-mail do segurado válido ("' + email + '")');
+        else if (!lista) falta.push('e-mail do segurado válido ("' + email + '")');
+        else email = lista.join(', ');
         var morada = fi.moradaBruta.replace(/\s+/g, ' ').trim();
         if (fi.localidade) {
           var loc = fi.localidade.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
           morada = morada.replace(new RegExp('[\\s,]+(\\d{4}-?\\d{3}|0{4,5})?\\s*' + loc + '$', 'i'), '').trim();
         }
-        morada = morada.replace(/[\s,]+(\d{4}-\d{3}|0{4,5})$/, '').replace(/,$/, '').trim();
-        if (!morada) falta.push('morada do local de risco');
+        // o PORTAL junta à morada "<CP ou 00000> <TERRA>" (a terra pode não ser a Localidade, ex.: "... 00000 LEIRIA"): corta isso
+        morada = morada.replace(/[\s,]+(\d{4}-?\d{3}|0{4,5})(\s+[^\d,]+)?$/, '').replace(/,$/, '').trim();
         if (falta.length) throw new Error('faltam dados: ' + falta.join(', '));
         var dados = {
           tipo: it.tipo, destinatario: fi.segurado, morada: morada, cp: fi.cp, localidade: fi.localidade, processo: ref,
@@ -587,7 +605,7 @@
         linha(it, 'a', 'enviado; a confirmar no arquivo...');
         await pausa(2000);
         var arq2 = await lerArquivo(objId);
-        var noArq = arq2.some(function (x) { return x.assunto === dados.assunto && x.para.indexOf(email) >= 0 && x.data.indexOf(hojeTxt()) === 0 && /true/i.test(x.enviado); });
+        var noArq = arq2.some(function (x) { return x.assunto === dados.assunto && x.para.indexOf(lista[0]) >= 0 && x.data.indexOf(hojeTxt()) === 0 && /true/i.test(x.enviado); });
         if (!noArq) return { estado: 'verificar', texto: 'o PORTAL disse "enviado" mas não aparece no Arquivo Emails Enviados: verificar à mão', parar: true };
         return { estado: 'ok', texto: 'ENVIADA para ' + email };
       } catch (e) {
