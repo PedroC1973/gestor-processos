@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Portal UON: abrir e aceitar processos a partir da folha
 // @namespace    gestao-processos
-// @version      3.2
+// @version      3.3
 // @description  (1) Na pesquisa aberta pelos links da folha, abre logo o processo. (2) Quando a folha confirma uma peritagem (azul), aceita o processo em "Por Confirmar": Aceitar, data e hora, "Perito" e Actualizar. (3) "Ir buscar ao portal": lê "Por Confirmar" e as fichas dos processos novos e manda-os à folha (só leitura). (4) Nos links da folha para o PORTAL principal, abre logo a ficha do processo. (5) "Enviar pelo portal": faz a carta (marcação ou pedido de elementos) a partir do modelo, carrega-a no processo e envia-a por e-mail ao segurado. Se faltar algum dado ou houver dúvida, PARA e diz o que fazer à mão.
 // @match        https://sinistros.uon.pt/Portal/*
 // @run-at       document-idle
@@ -436,6 +436,7 @@
       }
       escreve(d.perito, (marc ? 284.1 : 290.3) - F.widthOfTextAtSize(d.perito, T) / 2, 132, 200);
       if (erros.length) throw new Error(erros.join('; '));
+      try { pdf.setTitle((marc ? 'Carta de marcação de peritagem' : 'Pedido de elementos') + ' - ' + d.processo); } catch (e) {}
       return await pdf.save();
     }
 
@@ -474,11 +475,22 @@
         await abrir(f, '/Portal/Modules/Extension/Email/ObjText/EnviarEmail.aspx?ObjId=' + objId, function (d, w) {
           return d.getElementById('btnSendMail') && d.getElementById('txtTitulo') && d.getElementById('addOtherContacts') && typeof w.$find === 'function' && w.$find('txtEmailBody');
         }, 40000, 'o formulário de e-mail não abriu');
-        var w = f.contentWindow, d = f.contentDocument;
+        // estes visto recarregam a página inteira (postback): um de cada vez, e depois lê-se a página nova
+        function formPronto(d2, w2) { return d2.getElementById('btnSendMail') && d2.getElementById('txtTitulo') && d2.getElementById('addOtherContacts') && typeof w2.$find === 'function' && w2.$find('txtEmailBody'); }
         // nenhum contacto da lista; o destinatário vai sempre em "Adicionar outros emails"
-        Array.prototype.forEach.call(d.querySelectorAll('[id^=checkboxlistContactos_]'), function (c) { if (c.checked) c.click(); });
-        if (!d.getElementById('addOtherContacts').checked) d.getElementById('addOtherContacts').click();
-        var outros = await ate(function () { var o = d.getElementById('otherContacts'); return o && o.offsetParent !== null ? o : null; }, 10000, 'não apareceu o campo "outros emails"');
+        for (var k = 0; k < 10; k++) {
+          var c1 = Array.prototype.filter.call(f.contentDocument.querySelectorAll('[id^=checkboxlistContactos_]'), function (c) { return c.checked; })[0];
+          if (!c1) break;
+          var nc = f._cargas; c1.click();
+          await depoisDeCarregar(f, nc, formPronto, 30000, 'o formulário de e-mail não voltou depois de desmarcar um contacto');
+        }
+        if (!f.contentDocument.getElementById('addOtherContacts').checked) {
+          var na = f._cargas; f.contentDocument.getElementById('addOtherContacts').click();
+          await depoisDeCarregar(f, na, function (d2, w2) { var o = d2.getElementById('otherContacts'); return formPronto(d2, w2) && o && o.offsetParent !== null; }, 30000, 'não apareceu o campo "outros emails"');
+        }
+        var w = f.contentWindow, d = f.contentDocument;
+        var outros = d.getElementById('otherContacts');
+        if (!outros || outros.offsetParent === null || !d.getElementById('addOtherContacts').checked) throw new Error('não apareceu o campo "outros emails"');
         outros.value = dados.email;
         outros.dispatchEvent(new w.Event('input', { bubbles: true })); outros.dispatchEvent(new w.Event('change', { bubbles: true }));
         var tit = d.getElementById('txtTitulo');
@@ -489,8 +501,8 @@
         corpo += '<p>Melhores cumprimentos,<br>' + esc(dados.perito) + '</p>';
         w.$find('txtEmailBody').set_html(corpo);
         // anexo: só a carta carregada agora (mesmo nome, criada hoje, a mais recente)
-        var grelha = d.querySelector('[id^=ucListaDocPortal]');
-        if (!grelha) throw new Error('não encontrei a lista de anexos do e-mail');
+        var grelha = d.getElementById('ucListaDocPortal_RadGrid1');
+        if (!grelha || !linhasGrelha(grelha).length) throw new Error('não encontrei a lista de anexos do e-mail');
         var cand = linhasGrelha(grelha).map(docDaLinha).filter(function (x) { return x && x.nome === tp.ficheiro && x.data.indexOf(hojeTxt()) === 0; });
         cand.sort(function (a, b) { return +b.id - +a.id; });
         if (!sim) {
@@ -611,7 +623,7 @@
         var m = e && e.message ? e.message : String(e);
         if (fase === 'dados') return { estado: 'parou', texto: 'PAROU (fazer à mão): ' + m };
         if (fase === 'carregar') return { estado: 'erro', texto: 'PAROU ao carregar a carta (' + m + '). Ver no processo se a carta ficou carregada e fazer o resto à mão.', parar: true };
-        if (fase === 'email') return { estado: 'erro', texto: 'PAROU no e-mail (' + m + '). A carta ' + (sim ? 'não foi carregada' : 'já está carregada no processo') + '; ver o Arquivo Emails Enviados e, se não foi, enviar à mão. Não repetir aqui.', parar: true };
+        if (fase === 'email') return { estado: 'erro', texto: sim ? 'PAROU no e-mail (' + m + '). Ensaio: nada foi carregado nem enviado.' : 'PAROU no e-mail (' + m + '). A carta já está carregada no processo; ver o Arquivo Emails Enviados e, se não foi, enviar à mão. Não repetir aqui.', parar: true };
         return { estado: 'verificar', texto: 'verificar à mão: ' + m, parar: true };
       }
     }
