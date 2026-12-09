@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Portal UON: abrir e aceitar processos a partir da folha
 // @namespace    gestao-processos
-// @version      3.4
-// @description  (1) Na pesquisa aberta pelos links da folha, abre logo o processo. (2) Quando a folha confirma uma peritagem (azul), aceita o processo em "Por Confirmar": Aceitar, data e hora, "Perito" e Actualizar. (3) "Ir buscar ao portal": lê "Por Confirmar" e as fichas dos processos novos e manda-os à folha (só leitura). (4) Nos links da folha para o PORTAL principal, abre logo a ficha do processo. (5) "Enviar pelo portal": faz a carta (marcação ou pedido de elementos) a partir do modelo, carrega-a no processo e envia-a por e-mail ao segurado. Se faltar algum dado ou houver dúvida, PARA e diz o que fazer à mão.
+// @version      3.5
+// @description  (1) Na pesquisa aberta pelos links da folha, abre logo o processo. (2) Quando a folha confirma uma peritagem (azul), aceita o processo em "Por Confirmar": Aceitar, data e hora, "Perito" e Actualizar. (3) "Ir buscar ao portal": lê "Por Confirmar" e as fichas dos processos novos e manda-os à folha (só leitura). (4) Nos links da folha para o PORTAL principal, abre logo a ficha do processo. (5) "Enviar pelo portal": faz a carta (marcação ou pedido de elementos) a partir do modelo, carrega-a no processo e envia-a por e-mail ao segurado. Se faltar algum dado ou houver dúvida, PARA e diz o que fazer à mão. (6) "Enviar e registar" das mensagens da rota: manda ao Gestor Técnico do processo uma mensagem do PORTAL (Mensagens > Compor) com o assunto pedido pela folha.
 // @match        https://sinistros.uon.pt/Portal/*
 // @run-at       document-idle
 // @grant        none
@@ -174,7 +174,8 @@
     var ORIGEM_FOLHA = /^https:\/\/[a-z0-9-]+\.googleusercontent\.com$/;
     var TIPOS = {
       marc: { cat: 245, catNome: 'Carta marcação peritagem', ficheiro: 'carta marcação segurado', assunto: 'Marcação de peritagem', nome: 'marcação' },
-      elem: { cat: 220, catNome: '1ª carta', ficheiro: '1ª carta segurado', assunto: 'Pedido de elementos', nome: 'pedido de elementos' }
+      elem: { cat: 220, catNome: '1ª carta', ficheiro: '1ª carta segurado', assunto: 'Pedido de elementos', nome: 'pedido de elementos' },
+      aviso: { nome: 'aviso ao gestor' }
     };
     var ocupado = false, caixa = null, linhas = {}, ordem = [], titulo = '';
 
@@ -579,6 +580,93 @@
       } finally { f.remove(); }
     }
 
+    // ---- aviso ao gestor técnico (Mensagens > Compor): "Enviar e registar" das mensagens da rota
+    // lista de mensagens do processo (Mensagens > Arquivo): de, para, assunto, data
+    async function lerMensagens(objId) {
+      var f = moldura();
+      try {
+        return await abrir(f, '/Portal/Mensagens/ListaMensagens.aspx?masterObjId=' + objId, function (d) {
+          if (!d.getElementById('UcListaMensagens1_lstfiltro')) return null;
+          return Array.prototype.map.call(d.querySelectorAll('tr.GridBoxItem, tr.GridBoxAlterItem'), function (tr) {
+            var c = Array.prototype.map.call(tr.cells, function (x) { return txt(x); });
+            return { de: c[2] || '', para: c[3] || '', assunto: c[4] || '', data: c[5] || '' };
+          });
+        }, 30000, 'a lista de mensagens do processo não abriu');
+      } finally { f.remove(); }
+    }
+    async function avisarGestor(it) {
+      var ref = it.ref, assunto = String(it.assunto || '').trim(), sim = !!it.sim, fase = 'dados';
+      if (!/^\d{9}$/.test(ref) || !assunto || assunto.length > 80) return { estado: 'parou', texto: 'pedido inválido' };
+      try {
+        linha(it, 'a', 'a procurar o processo...');
+        var objId = await objIdDe(ref);
+        var antes = await lerMensagens(objId);
+        var mesmo = function (x) { return x.assunto.toLowerCase() === assunto.toLowerCase() && x.data.indexOf(hojeTxt()) === 0; };
+        if (antes.some(mesmo)) throw new Error('já há hoje uma mensagem "' + assunto + '" neste processo');
+        linha(it, 'a', 'a preencher a mensagem...');
+        var f = moldura();
+        try {
+          await abrir(f, '/Portal/Mensagens/Mensagem.aspx?masterobjid=' + objId, function (d) {
+            return d.getElementById('ucMensagem_btnAdicionar') && d.getElementById('ucMensagem_txtassunto') && d.querySelector('[id^=ucMensagem_dgintervenientes_chkEnviar_]');
+          }, 30000, 'Mensagens > Compor não abriu');
+          var d = f.contentDocument, w = f.contentWindow;
+          var lp = txt(d.getElementById('ucMensagem_lnkProcesso'));
+          if (lp.indexOf(ref) !== 0) throw new Error('o formulário abriu noutro processo (' + lp + ')');
+          var dest = Array.prototype.map.call(d.querySelectorAll('[id^=ucMensagem_dgintervenientes_chkEnviar_]'), function (c) {
+            var t = txt(c.closest('tr')), i = t.indexOf(':');
+            var nome = (i < 0 ? '' : t.slice(i + 1)).replace(/\S+@\S+/g, '').replace(/\s+/g, ' ').trim();
+            return { cb: c, papel: (i < 0 ? t : t.slice(0, i)).trim(), nome: nome };
+          });
+          var gest = dest.filter(function (x) { return /^gestor t[eé]cnico$/i.test(x.papel); });
+          if (!gest.length) throw new Error('o processo não tem Gestor Técnico nos destinatários');
+          if (gest.length > 1) throw new Error('há ' + gest.length + ' Gestores Técnicos nos destinatários');
+          dest.forEach(function (x) { if (x.cb.checked !== (x === gest[0])) x.cb.click(); });
+          Array.prototype.forEach.call(d.querySelectorAll('[id^=ucMensagem_dgintervenientes_chkCopiaEmail_]'), function (c) { if (c.checked) c.click(); });
+          var lei = d.getElementById('ucMensagem_chkavisoLeitura'); if (lei && lei.checked) lei.click();
+          var as = d.getElementById('ucMensagem_txtassunto');
+          as.value = assunto; as.dispatchEvent(new w.Event('input', { bubbles: true })); as.dispatchEvent(new w.Event('change', { bubbles: true }));
+          await pausa(500);
+          // confere antes de enviar
+          var problemas = [];
+          var marc = dest.filter(function (x) { return x.cb.checked; });
+          if (marc.length !== 1 || marc[0] !== gest[0]) problemas.push('destinatários marcados: ' + marc.length);
+          if (Array.prototype.some.call(d.querySelectorAll('[id^=ucMensagem_dgintervenientes_chkCopiaEmail_]'), function (c) { return c.checked; })) problemas.push('cópia por e-mail marcada');
+          if (as.value !== assunto) problemas.push('o assunto não ficou certo');
+          if (problemas.length) throw new Error('a mensagem não ficou bem preenchida: ' + problemas.join(', '));
+          var quem = gest[0].nome || 'Gestor Técnico';
+          if (sim) return { estado: 'simulado', texto: 'ENSAIO ok: mensagem preenchida para ' + quem + ' (nada enviado)' };
+          fase = 'enviar';
+          var n0 = f._cargas;
+          d.getElementById('ucMensagem_btnAdicionar').click();
+          await depoisDeCarregar(f, n0, function (d2) { return d2.body ? true : null; }, 60000, 'Enviar carregado mas o PORTAL não respondeu');
+        } finally { f.remove(); }
+        fase = 'verificar';
+        linha(it, 'a', 'enviada; a confirmar no arquivo...');
+        await pausa(1500);
+        var depois = await lerMensagens(objId);
+        if (!depois.some(mesmo)) return { estado: 'verificar', texto: 'carreguei em Enviar mas a mensagem não aparece no Arquivo de mensagens: verificar à mão (não repetir aqui)' };
+        return { estado: 'ok', texto: 'gestor avisado (' + quem + ')' };
+      } catch (e) {
+        var m = e && e.message ? e.message : String(e);
+        if (fase === 'dados') return { estado: 'parou', texto: 'PAROU (avisar à mão): ' + m };
+        return { estado: 'verificar', texto: 'verificar à mão no Arquivo de mensagens (' + m + '); não repetir aqui' };
+      }
+    }
+    var filaAvisos = [];
+    async function correrAvisos() {
+      if (ocupado) return;
+      ocupado = true; titulo = 'Avisos ao gestor (Mensagens do PORTAL)'; linhas = {}; ordem = [];
+      try {
+        while (filaAvisos.length) {
+          filaAvisos.forEach(function (q) { if (!linhas[q.it.ref + '|aviso']) linha(q.it, '', 'à espera'); });
+          var p = filaAvisos.shift(), it = p.it;
+          var r = await avisarGestor(it);
+          linha(it, r.estado, (it.sim && r.estado !== 'simulado' ? '[ensaio] ' : '') + r.texto);
+          p.responder({ gp: 'avisoRes', id: it.id, ref: it.ref, estado: r.estado, texto: r.texto });
+        }
+      } finally { ocupado = false; desenhar(); }
+    }
+
     // ---- uma carta, do princípio ao fim
     async function tratar(it, cfg, sim) {
       var tp = TIPOS[it.tipo], ref = it.ref, fase = 'dados';
@@ -678,8 +766,17 @@
       var fonte = ev.source, origem = ev.origin, d = ev.data;
       var responder = function (o) { try { fonte.postMessage(o, origem); } catch (e) {} };
       if (d.gp === 'olaCartas') { responder({ gp: ocupado ? 'cartasOcupado' : 'cartasPronto' }); return; }
+      if (d.gp === 'olaAviso') { responder({ gp: 'avisoPronto' }); return; }
+      if (d.gp === 'aviso') {
+        var av = { id: d.id, ref: String(d.ref || ''), tipo: 'aviso', assunto: String(d.assunto || ''), sim: !!d.sim };
+        if (filaAvisos.some(function (q) { return q.it.ref === av.ref; }) || (linhas[av.ref + '|aviso'] && linhas[av.ref + '|aviso'].estado === 'a')) { responder({ gp: 'avisoRes', id: av.id, ref: av.ref, estado: 'parou', texto: 'este processo já está a ser tratado' }); return; }
+        filaAvisos.push({ it: av, responder: responder });
+        responder({ gp: 'avisoAceite', id: av.id });
+        correrAvisos();
+        return;
+      }
       if (d.gp !== 'cartas' || ocupado) return;
-      var itens = (d.itens || []).filter(function (x) { return x && TIPOS[x.tipo]; }), sim = !!d.sim;
+      var itens = (d.itens || []).filter(function (x) { return x && TIPOS[x.tipo] && x.tipo !== 'aviso'; }), sim = !!d.sim;
       var cfg = { perito: String(d.perito || '').trim(), telemovel: String(d.telemovel || '').trim(), modelos: d.modelos || {} };
       if (!d.modelos) {   // folha antiga (Code.gs sem as folhas das cartas): não se faz nada
         titulo = 'Enviar cartas pelo portal'; linhas = {}; ordem = [];
@@ -703,6 +800,7 @@
         }
         ocupado = false; desenhar();
         responder({ gp: 'cartasFim' });
+        correrAvisos();
       })();
     });
   }
