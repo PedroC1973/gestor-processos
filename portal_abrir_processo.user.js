@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Portal UON: abrir e aceitar processos a partir da folha
 // @namespace    gestao-processos
-// @version      3.5
-// @description  (1) Na pesquisa aberta pelos links da folha, abre logo o processo. (2) Quando a folha confirma uma peritagem (azul), aceita o processo em "Por Confirmar": Aceitar, data e hora, "Perito" e Actualizar. (3) "Ir buscar ao portal": lê "Por Confirmar" e as fichas dos processos novos e manda-os à folha (só leitura). (4) Nos links da folha para o PORTAL principal, abre logo a ficha do processo. (5) "Enviar pelo portal": faz a carta (marcação ou pedido de elementos) a partir do modelo, carrega-a no processo e envia-a por e-mail ao segurado. Se faltar algum dado ou houver dúvida, PARA e diz o que fazer à mão. (6) "Enviar e registar" das mensagens da rota: manda ao Gestor Técnico do processo uma mensagem do PORTAL (Mensagens > Compor) com o assunto pedido pela folha.
+// @version      3.6
+// @description  (1) Na pesquisa aberta pelos links da folha, abre logo o processo. (2) Quando a folha confirma uma peritagem (azul), aceita o processo em "Por Confirmar": Aceitar, data e hora, "Perito" e Actualizar. (3) "Ir buscar ao portal": lê "Por Confirmar" e as fichas dos processos novos e manda-os à folha (só leitura). (4) Nos links da folha para o PORTAL principal, abre logo a ficha do processo. (5) "Enviar pelo portal": faz a carta (marcação ou pedido de elementos) a partir do modelo, carrega-a no processo e envia-a por e-mail ao segurado. Se faltar algum dado ou houver dúvida, PARA e diz o que fazer à mão. (6) "Enviar e registar" das mensagens da rota: manda ao Gestor Técnico do processo uma mensagem do PORTAL (Mensagens > Compor) com o assunto pedido pela folha. (7) Botão "E-mail" das mensagens da rota: envia a mensagem por e-mail ao segurado (e-mail da ficha), pelo e-mail normal do PORTAL, sem anexo, e confirma no arquivo.
 // @match        https://sinistros.uon.pt/Portal/*
 // @run-at       document-idle
 // @grant        none
@@ -175,7 +175,8 @@
     var TIPOS = {
       marc: { cat: 245, catNome: 'Carta marcação peritagem', ficheiro: 'carta marcação segurado', assunto: 'Marcação de peritagem', nome: 'marcação' },
       elem: { cat: 220, catNome: '1ª carta', ficheiro: '1ª carta segurado', assunto: 'Pedido de elementos', nome: 'pedido de elementos' },
-      aviso: { nome: 'aviso ao gestor' }
+      aviso: { nome: 'aviso ao gestor' },
+      emailseg: { nome: 'e-mail ao segurado' }
     };
     var ocupado = false, caixa = null, linhas = {}, ordem = [], titulo = '';
 
@@ -537,20 +538,25 @@
         // texto do e-mail: um parágrafo por linha "Texto do e-mail" da folha da carta
         var corpo = dados.corpoEmail.map(function (p) { return '<p>' + esc(p) + '</p>'; }).join('');
         w.$find('txtEmailBody').set_html(corpo);
-        // anexo: só a carta carregada agora (mesmo nome, criada hoje, a mais recente)
+        // anexo: só a carta carregada agora (mesmo nome, criada hoje, a mais recente); sem anexo (tp null): nenhum marcado
         var grelha = d.getElementById('ucListaDocPortal_RadGrid1');
-        if (!grelha || !linhasGrelha(grelha).length) throw new Error('não encontrei a lista de anexos do e-mail');
-        var cand = linhasGrelha(grelha).map(docDaLinha).filter(function (x) { return x && x.nome === tp.ficheiro && x.data.indexOf(hojeTxt()) === 0; });
-        cand.sort(function (a, b) { return +b.id - +a.id; });
-        if (!sim) {
-          if (!cand.length) throw new Error('a carta carregada não aparece nos anexos do e-mail');
-          var cb = cand[0].tr.querySelector('input[type=checkbox]');
-          if (!cb) throw new Error('não consigo marcar a carta como anexo');
-          if (!cb.checked) cb.click();
+        var vistosAnexos = function () { return grelha ? Array.prototype.slice.call(grelha.querySelectorAll('tr.rgRow input[type=checkbox], tr.rgAltRow input[type=checkbox]')) : []; };
+        if (!tp) {
+          vistosAnexos().forEach(function (c) { if (c.checked) c.click(); });
+        } else {
+          if (!grelha || !linhasGrelha(grelha).length) throw new Error('não encontrei a lista de anexos do e-mail');
+          var cand = linhasGrelha(grelha).map(docDaLinha).filter(function (x) { return x && x.nome === tp.ficheiro && x.data.indexOf(hojeTxt()) === 0; });
+          cand.sort(function (a, b) { return +b.id - +a.id; });
+          if (!sim) {
+            if (!cand.length) throw new Error('a carta carregada não aparece nos anexos do e-mail');
+            var cb = cand[0].tr.querySelector('input[type=checkbox]');
+            if (!cb) throw new Error('não consigo marcar a carta como anexo');
+            if (!cb.checked) cb.click();
+          }
         }
         await pausa(800);
         // confere tudo antes de enviar
-        var marcados = Array.prototype.filter.call(grelha.querySelectorAll('tr.rgRow input[type=checkbox], tr.rgAltRow input[type=checkbox]'), function (c) { return c.checked; }).length;
+        var marcados = vistosAnexos().filter(function (c) { return c.checked; }).length;
         var contactos = Array.prototype.filter.call(d.querySelectorAll('[id^=checkboxlistContactos_]'), function (c) { return c.checked; }).length;
         var remet = d.getElementById('drpContactosSender');
         var est = d.getElementById('chkObjSubCategoria_ObjEstado');
@@ -563,7 +569,8 @@
         if (!dados.corpoEmail.every(function (p) { return lidoTxt.indexOf(p.slice(0, 25)) >= 0; })) problemas.push('o texto do e-mail não ficou');
         if (!remet || !/@/.test(remet.value)) problemas.push('sem remetente');
         if (est && est.checked) problemas.push('"Alterar estado" está marcado');
-        if (!sim && marcados !== 1) problemas.push(marcados + ' anexos marcados (devia ser 1)');
+        if (tp && !sim && marcados !== 1) problemas.push(marcados + ' anexos marcados (devia ser 1)');
+        if (!tp && marcados) problemas.push(marcados + ' anexos marcados (devia ser nenhum)');
         if (problemas.length) throw new Error('o e-mail não ficou bem preenchido: ' + problemas.join(', '));
         if (sim) return 'simulado';
         var n0 = f._cargas;
@@ -652,17 +659,52 @@
         return { estado: 'verificar', texto: 'verificar à mão no Arquivo de mensagens (' + m + '); não repetir aqui' };
       }
     }
+    // ---- e-mail ao segurado com a mensagem da rota (sem anexo): botão "E-mail" das mensagens da rota (v3.6)
+    // e-mail da ficha; mesmo assunto já enviado hoje = pára; confirma no Arquivo Emails Enviados.
+    async function emailSegurado(it) {
+      var ref = it.ref, assunto = String(it.assunto || '').trim(), sim = !!it.sim, fase = 'dados';
+      var corpo = String(it.texto || '').split(/\r?\n/).map(function (p) { return p.replace(/\s+/g, ' ').trim(); }).filter(Boolean);
+      if (!/^\d{9}$/.test(ref) || !assunto || !corpo.length) return { estado: 'parou', texto: 'pedido inválido (sem assunto ou sem texto)' };
+      try {
+        linha(it, 'a', 'a procurar o processo...');
+        var objId = await objIdDe(ref);
+        linha(it, 'a', 'a ler a ficha e o arquivo de e-mails...');
+        var fi = await lerFichaCompleta(objId);
+        var lista = emails(fi.email);
+        if (!fi.email) throw new Error('a ficha não tem e-mail do segurado');
+        if (!lista) throw new Error('e-mail do segurado inválido na ficha ("' + fi.email + '")');
+        var arq = await lerArquivo(objId);
+        var ja = arq.filter(function (x) { return x.assunto.toLowerCase() === assunto.toLowerCase() && x.data.indexOf(hojeTxt()) === 0; })[0];
+        if (ja) throw new Error('já foi enviado hoje um e-mail "' + ja.assunto + '" neste processo');
+        var dados = { email: lista.join(', '), assunto: assunto, corpoEmail: corpo };
+        fase = 'email';
+        linha(it, 'a', sim ? 'a preencher o e-mail (ensaio)...' : 'a enviar o e-mail para ' + dados.email + '...');
+        var r = await enviarEmail(objId, null, dados, sim);
+        if (r === 'simulado') return { estado: 'simulado', texto: 'ENSAIO ok: e-mail preenchido para ' + dados.email + ' (nada enviado)' };
+        fase = 'verificar';
+        linha(it, 'a', 'enviado; a confirmar no arquivo...');
+        await pausa(2000);
+        var arq2 = await lerArquivo(objId);
+        var noArq = arq2.some(function (x) { return x.assunto === assunto && x.para.indexOf(lista[0]) >= 0 && x.data.indexOf(hojeTxt()) === 0 && /true/i.test(x.enviado); });
+        if (!noArq) return { estado: 'verificar', texto: 'o PORTAL disse "enviado" mas não aparece no Arquivo Emails Enviados: verificar à mão (não repetir aqui)' };
+        return { estado: 'ok', texto: 'e-mail enviado para ' + dados.email };
+      } catch (e) {
+        var m = e && e.message ? e.message : String(e);
+        if (fase === 'dados') return { estado: 'parou', texto: 'PAROU (nada enviado): ' + m };
+        return { estado: 'verificar', texto: sim ? 'PAROU no e-mail (' + m + '). Ensaio: nada enviado.' : 'verificar à mão no Arquivo Emails Enviados (' + m + '); não repetir aqui' };
+      }
+    }
     var filaAvisos = [];
     async function correrAvisos() {
       if (ocupado) return;
-      ocupado = true; titulo = 'Avisos ao gestor (Mensagens do PORTAL)'; linhas = {}; ordem = [];
+      ocupado = true; titulo = 'Mensagens da rota (PORTAL)'; linhas = {}; ordem = [];
       try {
         while (filaAvisos.length) {
-          filaAvisos.forEach(function (q) { if (!linhas[q.it.ref + '|aviso']) linha(q.it, '', 'à espera'); });
+          filaAvisos.forEach(function (q) { if (!linhas[q.it.ref + '|' + q.it.tipo]) linha(q.it, '', 'à espera'); });
           var p = filaAvisos.shift(), it = p.it;
-          var r = await avisarGestor(it);
+          var r = it.tipo === 'emailseg' ? await emailSegurado(it) : await avisarGestor(it);
           linha(it, r.estado, (it.sim && r.estado !== 'simulado' ? '[ensaio] ' : '') + r.texto);
-          p.responder({ gp: 'avisoRes', id: it.id, ref: it.ref, estado: r.estado, texto: r.texto });
+          p.responder({ gp: it.tipo === 'emailseg' ? 'emailRes' : 'avisoRes', id: it.id, ref: it.ref, estado: r.estado, texto: r.texto });
         }
       } finally { ocupado = false; desenhar(); }
     }
@@ -769,14 +811,22 @@
       if (d.gp === 'olaAviso') { responder({ gp: 'avisoPronto' }); return; }
       if (d.gp === 'aviso') {
         var av = { id: d.id, ref: String(d.ref || ''), tipo: 'aviso', assunto: String(d.assunto || ''), sim: !!d.sim };
-        if (filaAvisos.some(function (q) { return q.it.ref === av.ref; }) || (linhas[av.ref + '|aviso'] && linhas[av.ref + '|aviso'].estado === 'a')) { responder({ gp: 'avisoRes', id: av.id, ref: av.ref, estado: 'parou', texto: 'este processo já está a ser tratado' }); return; }
+        if (filaAvisos.some(function (q) { return q.it.ref === av.ref && q.it.tipo === 'aviso'; }) || (linhas[av.ref + '|aviso'] && linhas[av.ref + '|aviso'].estado === 'a')) { responder({ gp: 'avisoRes', id: av.id, ref: av.ref, estado: 'parou', texto: 'este processo já está a ser tratado' }); return; }
         filaAvisos.push({ it: av, responder: responder });
         responder({ gp: 'avisoAceite', id: av.id });
         correrAvisos();
         return;
       }
+      if (d.gp === 'email') {
+        var em = { id: d.id, ref: String(d.ref || ''), tipo: 'emailseg', assunto: String(d.assunto || ''), texto: String(d.texto || ''), sim: !!d.sim };
+        if (filaAvisos.some(function (q) { return q.it.ref === em.ref && q.it.tipo === 'emailseg'; }) || (linhas[em.ref + '|emailseg'] && linhas[em.ref + '|emailseg'].estado === 'a')) { responder({ gp: 'emailRes', id: em.id, ref: em.ref, estado: 'parou', texto: 'este e-mail já está a ser tratado' }); return; }
+        filaAvisos.push({ it: em, responder: responder });
+        responder({ gp: 'emailAceite', id: em.id });
+        correrAvisos();
+        return;
+      }
       if (d.gp !== 'cartas' || ocupado) return;
-      var itens = (d.itens || []).filter(function (x) { return x && TIPOS[x.tipo] && x.tipo !== 'aviso'; }), sim = !!d.sim;
+      var itens = (d.itens || []).filter(function (x) { return x && TIPOS[x.tipo] && x.tipo !== 'aviso' && x.tipo !== 'emailseg'; }), sim = !!d.sim;
       var cfg = { perito: String(d.perito || '').trim(), telemovel: String(d.telemovel || '').trim(), modelos: d.modelos || {} };
       if (!d.modelos) {   // folha antiga (Code.gs sem as folhas das cartas): não se faz nada
         titulo = 'Enviar cartas pelo portal'; linhas = {}; ordem = [];
