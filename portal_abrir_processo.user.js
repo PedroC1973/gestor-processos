@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Portal UON: abrir e aceitar processos a partir da folha
 // @namespace    gestao-processos
-// @version      3.6
-// @description  (1) Na pesquisa aberta pelos links da folha, abre logo o processo. (2) Quando a folha confirma uma peritagem (azul), aceita o processo em "Por Confirmar": Aceitar, data e hora, "Perito" e Actualizar. (3) "Ir buscar ao portal": lê "Por Confirmar" e as fichas dos processos novos e manda-os à folha (só leitura). (4) Nos links da folha para o PORTAL principal, abre logo a ficha do processo. (5) "Enviar pelo portal": faz a carta (marcação ou pedido de elementos) a partir do modelo, carrega-a no processo e envia-a por e-mail ao segurado. Se faltar algum dado ou houver dúvida, PARA e diz o que fazer à mão. (6) "Enviar e registar" das mensagens da rota: manda ao Gestor Técnico do processo uma mensagem do PORTAL (Mensagens > Compor) com o assunto pedido pela folha. (7) Botão "E-mail" das mensagens da rota: envia a mensagem por e-mail ao segurado (e-mail da ficha), pelo e-mail normal do PORTAL, sem anexo, e confirma no arquivo.
+// @version      3.7
+// @description  (1) Na pesquisa aberta pelos links da folha, abre logo o processo. (2) Quando a folha confirma uma peritagem (azul), aceita o processo em "Por Confirmar": Aceitar, data e hora, "Perito" e Actualizar. (3) "Ir buscar ao portal": lê "Por Confirmar" e as fichas dos processos novos e manda-os à folha (só leitura). (4) Nos links da folha para o PORTAL principal, abre logo a ficha do processo. (5) "Enviar pelo portal": faz a carta (marcação ou pedido de elementos) a partir do modelo, carrega-a no processo e envia-a por e-mail ao segurado. Se faltar algum dado ou houver dúvida, PARA e diz o que fazer à mão. (6) "Enviar e registar" das mensagens da rota: manda ao Gestor Técnico do processo uma mensagem do PORTAL (Mensagens > Compor) com o assunto pedido pela folha. (7) Botão "E-mail" das mensagens da rota: envia a mensagem por e-mail ao segurado (e-mail da ficha), pelo e-mail normal do PORTAL, sem anexo, e confirma no arquivo. (8) Reabertura na aba PS Encerramento: lê a ficha de um processo que não está na folha (só leitura).
 // @match        https://sinistros.uon.pt/Portal/*
 // @run-at       document-idle
 // @grant        none
@@ -176,7 +176,8 @@
       marc: { cat: 245, catNome: 'Carta marcação peritagem', ficheiro: 'carta marcação segurado', assunto: 'Marcação de peritagem', nome: 'marcação' },
       elem: { cat: 220, catNome: '1ª carta', ficheiro: '1ª carta segurado', assunto: 'Pedido de elementos', nome: 'pedido de elementos' },
       aviso: { nome: 'aviso ao gestor' },
-      emailseg: { nome: 'e-mail ao segurado' }
+      emailseg: { nome: 'e-mail ao segurado' },
+      ficha: { nome: 'ler a ficha (reabertura)' }
     };
     var ocupado = false, caixa = null, linhas = {}, ordem = [], titulo = '';
 
@@ -694,17 +695,45 @@
         return { estado: 'verificar', texto: sim ? 'PAROU no e-mail (' + m + '). Ensaio: nada enviado.' : 'verificar à mão no Arquivo Emails Enviados (' + m + '); não repetir aqui' };
       }
     }
+    // ---- ler a ficha de um processo (só leitura) para a folha o criar: reabertura na aba "PS Encerramento" (v3.7)
+    // Mesmos campos do "Ir buscar ao portal" (ficha ProcMb pelo objId); a ficha tem de ser deste processo, senão pára.
+    var FICHA_MB = '/Portal/Modules/Extension/DynamicForms/DynamicFormsVue.aspx?code=ProcMb&objSubCategoriaId=4001&parentObjId=';
+    async function lerProcesso(it) {
+      var ref = it.ref;
+      if (!/^\d{9}$/.test(ref)) return { estado: 'parou', texto: 'número inválido' };
+      try {
+        linha(it, 'a', 'a procurar o processo...');
+        var objId = await objIdDe(ref);
+        linha(it, 'a', 'a ler a ficha...');
+        var f = moldura(), o;
+        try {
+          o = await abrir(f, FICHA_MB + objId, function (d) {
+            var labs = d.querySelectorAll('label.col-form-label');
+            if (labs.length < 5) return null;
+            var x = {};
+            Array.prototype.forEach.call(labs, function (l) { var n = l.nextElementSibling; x[l.textContent.trim().replace(/:$/, '')] = n ? n.textContent.replace(/\s+/g, ' ').trim() : ''; });
+            return String(x['Ref. UON'] || '').replace(/\D/g, '') === ref ? x : null;
+          }, 30000, 'a ficha do processo não abriu (ou é de outro processo)');
+        } finally { f.remove(); }
+        var dados = { ref: ref, cliente: o['Cliente'] || '', segurado: o['Segurado'] || '', tel: o['Telemóvel'] || o['Telefone'] || '',
+          morada: o['Morada'] || '', cp: [o['Cod Postal'], o['Concelho']].filter(Boolean).join(' '), produto: o['Produto'] || '' };
+        if (!dados.cliente || !dados.segurado) return { estado: 'parou', texto: 'a ficha não tem ' + (!dados.cliente ? 'o cliente (seguradora)' : 'o segurado') };
+        return { estado: 'ok', texto: 'ficha lida', dados: dados };
+      } catch (e) {
+        return { estado: 'parou', texto: e && e.message ? e.message : String(e) };
+      }
+    }
     var filaAvisos = [];
     async function correrAvisos() {
       if (ocupado) return;
-      ocupado = true; titulo = 'Mensagens da rota (PORTAL)'; linhas = {}; ordem = [];
+      ocupado = true; titulo = 'Pedidos da folha (PORTAL)'; linhas = {}; ordem = [];
       try {
         while (filaAvisos.length) {
           filaAvisos.forEach(function (q) { if (!linhas[q.it.ref + '|' + q.it.tipo]) linha(q.it, '', 'à espera'); });
           var p = filaAvisos.shift(), it = p.it;
-          var r = it.tipo === 'emailseg' ? await emailSegurado(it) : await avisarGestor(it);
+          var r = it.tipo === 'emailseg' ? await emailSegurado(it) : (it.tipo === 'ficha' ? await lerProcesso(it) : await avisarGestor(it));
           linha(it, r.estado, (it.sim && r.estado !== 'simulado' ? '[ensaio] ' : '') + r.texto);
-          p.responder({ gp: it.tipo === 'emailseg' ? 'emailRes' : 'avisoRes', id: it.id, ref: it.ref, estado: r.estado, texto: r.texto });
+          p.responder({ gp: it.tipo === 'emailseg' ? 'emailRes' : (it.tipo === 'ficha' ? 'fichaRes' : 'avisoRes'), id: it.id, ref: it.ref, estado: r.estado, texto: r.texto, dados: r.dados || null });
         }
       } finally { ocupado = false; desenhar(); }
     }
@@ -825,8 +854,15 @@
         correrAvisos();
         return;
       }
+      if (d.gp === 'ficha') {
+        var fi = { id: d.id, ref: String(d.ref || ''), tipo: 'ficha', sim: false };
+        filaAvisos.push({ it: fi, responder: responder });
+        responder({ gp: 'fichaAceite', id: fi.id });
+        correrAvisos();
+        return;
+      }
       if (d.gp !== 'cartas' || ocupado) return;
-      var itens = (d.itens || []).filter(function (x) { return x && TIPOS[x.tipo] && x.tipo !== 'aviso' && x.tipo !== 'emailseg'; }), sim = !!d.sim;
+      var itens = (d.itens || []).filter(function (x) { return x && TIPOS[x.tipo] && x.tipo !== 'aviso' && x.tipo !== 'emailseg' && x.tipo !== 'ficha'; }), sim = !!d.sim;
       var cfg = { perito: String(d.perito || '').trim(), telemovel: String(d.telemovel || '').trim(), modelos: d.modelos || {} };
       if (!d.modelos) {   // folha antiga (Code.gs sem as folhas das cartas): não se faz nada
         titulo = 'Enviar cartas pelo portal'; linhas = {}; ordem = [];
