@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Portal UON: abrir e aceitar processos a partir da folha
 // @namespace    gestao-processos
-// @version      3.10
+// @version      3.11
 // @description  (1) Na pesquisa aberta pelos links da folha, abre logo o processo. (2) Quando a folha confirma uma peritagem (azul), aceita o processo em "Por Confirmar": Aceitar, data e hora, "Perito" e Actualizar. (3) "Ir buscar ao portal": lê "Por Confirmar" e as fichas dos processos novos e manda-os à folha (só leitura). (4) Nos links da folha para o PORTAL principal, abre logo a ficha do processo. (5) "Enviar pelo portal": faz a carta (marcação ou pedido de elementos) a partir do modelo, carrega-a no processo e envia-a por e-mail ao segurado. Se faltar algum dado ou houver dúvida, PARA e diz o que fazer à mão. (6) "Enviar e registar" das mensagens da rota: manda ao Gestor Técnico do processo uma mensagem do PORTAL (Mensagens > Compor) com o assunto pedido pela folha. (7) Botão "E-mail" das mensagens da rota: envia a mensagem por e-mail ao segurado (e-mail da ficha), pelo e-mail normal do PORTAL, sem anexo, e confirma no arquivo. (8) Reabertura na aba PS Encerramento: lê a ficha de um processo que não está na folha (só leitura). (9) Copia também o e-mail do segurado; no "Reforço" envia para o e-mail indicado na folha.
 // @match        https://sinistros.uon.pt/Portal/*
 // @run-at       document-idle
@@ -788,6 +788,22 @@
       } finally { ocupado = false; desenhar(); }
     }
 
+    // ---- 2.ª, 3.ª… carta ao mesmo destinatário (v3.11): nº = maior "Nª" nos nomes dos documentos ou nº de e-mails já enviados, + 1
+    function semOrdem(s) { return String(s || '').replace(/^\s*\d+\s*[ºª°]\s*/, ''); }
+    function baseFicheiro(tipo, dest) { return tipo === 'marc' ? 'carta marcação segurado' : tipo === 'elemLes' ? 'carta lesado ' + dest : 'carta segurado'; }
+    function nomeFicheiro(tipo, dest, n) { return tipo === 'marc' && n < 2 ? 'carta marcação segurado' : n + 'ª ' + baseFicheiro(tipo, dest); }
+    function numDoc(nome, tipo, dest) {
+      var b = baseFicheiro(tipo, dest).replace(/\s+/g, ' ').toLowerCase(), t = String(nome || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      if (t === b) return 1;
+      var m = /^(\d+)\s*[ºª°]\s*(.*)$/.exec(t);
+      return m && m[2] === b ? +m[1] : 0;
+    }
+    /** "Pedido de elementos" -> "2º Pedido de elementos" (n >= 2); sem "pedido", põe "2º " à frente. */
+    function numerarAssunto(t, n) {
+      t = String(t || ''); if (n < 2) return t;
+      var r = t.replace(/(^|\s)([Pp])edido/, function (x, a, p) { return a + n + 'º ' + p + 'edido'; });
+      return r === t ? n + 'º ' + t : r;
+    }
     // ---- uma carta, do princípio ao fim (elemLes: a carta a um lesado, da CV it.cvId)
     async function tratar(it, cfg, sim) {
       var tp = TIPOS[it.tipo], ref = it.ref, fase = 'dados', les = it.tipo === 'elemLes';
@@ -849,11 +865,22 @@
         // o PORTAL junta à morada "<CP ou 00000> <TERRA>" (a terra pode não ser a Localidade, ex.: "... 00000 LEIRIA"): corta isso
         morada = morada.replace(/[\s,]+(\d{4}-?\d{3}|0{4,5})(\s+[^\d,]+)?$/, '').replace(/,$/, '').trim();
         if (falta.length) throw new Error('faltam dados: ' + falta.join(', '));
-        // já enviada a este destinatário? (não se repete, salvo reenvio pedido na folha); a do segurado não trava a do lesado
-        var M0 = M, assuntos = [tp.assunto.toLowerCase(), M0.assuntoEmail.toLowerCase()];
-        var ja = arq.filter(function (x) { var a = x.assunto.toLowerCase(); return assuntos.some(function (s) { return a.indexOf(s) === 0; }) && x.para.toLowerCase().indexOf(lista[0].toLowerCase()) >= 0; })[0];
-        if (ja && !it.reenvio) throw new Error('já foi enviado um e-mail "' + ja.assunto + '" para ' + lista[0] + ' em ' + ja.data.slice(0, 10) + ' — confirme e marque "Já enviada" à mão');
-        if (les) tp = Object.assign({}, tp, { ficheiro: '1ª carta lesado ' + dest });
+        // já há carta a este destinatário? (documento "Nª carta ..." ou e-mail com o assunto, com ou sem "Nº"); a do segurado não trava a do lesado.
+        // Sem pedido da folha (it.n) nem reenvio: não envia e pergunta se manda a seguinte (v3.11)
+        var assuntos = [semOrdem(tp.assunto).toLowerCase(), semOrdem(M.assuntoEmail).toLowerCase()];
+        var enviados = arq.filter(function (x) { var a = semOrdem(x.assunto).toLowerCase(); return assuntos.some(function (s) { return a.indexOf(s) === 0; }) && x.para.toLowerCase().indexOf(lista[0].toLowerCase()) >= 0; });
+        var nDocs = 0, ultDoc = null;
+        docs.forEach(function (x) { var k = numDoc(x.nome, it.tipo, dest); if (k && k >= nDocs) { nDocs = k; ultDoc = x; } });
+        var feitas = Math.max(nDocs, enviados.length), n = feitas + 1;
+        if (feitas && !it.reenvio) {
+          var ultE = enviados[enviados.length - 1];
+          var desc = ultDoc ? '"' + ultDoc.nome + '" de ' + String(ultDoc.data || '').slice(0, 10) : 'e-mail "' + ultE.assunto + '" de ' + String(ultE.data || '').slice(0, 10);
+          if (!it.n) return { estado: 'existe', n: n, texto: 'já existe ' + (feitas === 1 ? 'uma carta' : feitas + ' cartas') + ' a ' + (les ? dest : 'este segurado') + ' (' + desc + '). Mandar a ' + n + 'ª?' };
+          if (Number(it.n) !== n) throw new Error('o nº de cartas no PORTAL mudou (agora seria a ' + n + 'ª, não a ' + it.n + 'ª): confirme no processo');
+        }
+        tp = Object.assign({}, tp, { ficheiro: nomeFicheiro(it.tipo, dest, n) });
+        if (it.tipo !== 'marc' && n > 1) M = Object.assign({}, M, { assuntoCarta: numerarAssunto(M.assuntoCarta, n), assuntoEmail: numerarAssunto(M.assuntoEmail, n) });   // a marcação fica igual
+        if (n > 1) it.quem = n + 'ª carta' + (it.quem ? ' ' + it.quem : '');
         var hoje = docs.filter(function (x) { return x.nome === tp.ficheiro && x.data.indexOf(hojeTxt()) === 0; })[0];
         if (hoje) throw new Error('já há uma "' + tp.ficheiro + '" carregada hoje neste processo');
         if (les) { morada = cvLes.morada; }
@@ -899,8 +926,8 @@
       if (!ORIGEM_FOLHA.test(ev.origin) || !ev.data || !ev.data.gp) return;
       var fonte = ev.source, origem = ev.origin, d = ev.data;
       var responder = function (o) { try { fonte.postMessage(o, origem); } catch (e) {} };
-      if (d.gp === 'olaCartas') { responder({ gp: ocupado ? 'cartasOcupado' : 'cartasPronto', v: 310 }); return; }
-      if (d.gp === 'olaAviso') { responder({ gp: 'avisoPronto', v: 310 }); return; }
+      if (d.gp === 'olaCartas') { responder({ gp: ocupado ? 'cartasOcupado' : 'cartasPronto', v: 311 }); return; }
+      if (d.gp === 'olaAviso') { responder({ gp: 'avisoPronto', v: 311 }); return; }
       if (d.gp === 'aviso') {
         var av = { id: d.id, ref: String(d.ref || ''), tipo: 'aviso', assunto: String(d.assunto || ''), sim: !!d.sim };
         if (filaAvisos.some(function (q) { return q.it.ref === av.ref && q.it.tipo === 'aviso'; }) || (linhas[av.ref + '|aviso'] && linhas[av.ref + '|aviso'].estado === 'a')) { responder({ gp: 'avisoRes', id: av.id, ref: av.ref, estado: 'parou', texto: 'este processo já está a ser tratado' }); return; }
@@ -933,7 +960,8 @@
       }
       if (d.gp !== 'cartas' || ocupado) return;
       var itens = (d.itens || []).filter(function (x) { return x && TIPOS[x.tipo] && x.tipo !== 'aviso' && x.tipo !== 'emailseg' && x.tipo !== 'ficha' && x.tipo !== 'cv'; }).map(function (x) {
-        return { ref: String(x.ref || ''), tipo: x.tipo, elementos: x.elementos, elemCV: x.elemCV, reenvio: !!x.reenvio, quem: x.tipo === 'elem' ? 'Segurado' : '' };
+        return { ref: String(x.ref || ''), tipo: x.tipo, elementos: x.elementos, elemCV: x.elemCV, reenvio: !!x.reenvio, quem: x.tipo === 'elem' ? 'Segurado' : '',
+                 n: Number(x.n) > 1 ? Math.floor(Number(x.n)) : 0, cvId: x.cvId ? String(x.cvId) : '' };
       }), sim = !!d.sim;
       var cfg = { perito: String(d.perito || '').trim(), telemovel: String(d.telemovel || '').trim(), modelos: d.modelos || {} };
       if (!d.modelos) {   // folha antiga (Code.gs sem as folhas das cartas): não se faz nada
@@ -953,21 +981,24 @@
           if (parar) { linha(it, 'parou', 'não tratada (parou antes)'); responder({ gp: 'cartaRes', ref: it.ref, tipo: it.tipo, estado: 'parou', texto: 'não tratada (parou antes)' }); continue; }
           if (it.tipo === 'elemLes') {   // uma carta por cada CV de lesado
             var subs = null;
-            try { subs = await lesadosDe(it); linha(it, 'ok', subs.length + ' CV de lesado'); }
+            try {
+              if (it.cvId) subs = [{ ref: it.ref, tipo: 'elemLes', cvId: it.cvId, elemCV: it.elemCV, reenvio: it.reenvio, n: it.n, quem: 'Lesado (CV ' + it.cvId + ')' }];   // N.ª carta a um lesado já escolhido
+              else { subs = await lesadosDe(it); linha(it, 'ok', subs.length + ' CV de lesado'); }
+            }
             catch (e) { var mm = 'PAROU (fazer à mão): ' + (e && e.message ? e.message : e); linha(it, 'parou', mm); responder({ gp: 'cartaRes', ref: it.ref, tipo: it.tipo, quem: 'Lesado(s)', estado: 'parou', texto: mm }); continue; }
             for (var j = 0; j < subs.length; j++) {
               var s = subs[j];
               if (parar) { linha(s, 'parou', 'não tratada (parou antes)'); responder({ gp: 'cartaRes', ref: s.ref, tipo: s.tipo, quem: s.quem, estado: 'parou', texto: 'não tratada (parou antes)' }); continue; }
               var r2 = await tratar(s, cfg, sim);
               linha(s, r2.estado, r2.texto);
-              responder({ gp: 'cartaRes', ref: s.ref, tipo: s.tipo, quem: s.quem, estado: r2.estado, texto: r2.texto });
+              responder({ gp: 'cartaRes', ref: s.ref, tipo: s.tipo, quem: s.quem, cvId: s.cvId, n: r2.n || 0, estado: r2.estado, texto: r2.texto });
               if (r2.parar) parar = true;
             }
             continue;
           }
           var r = await tratar(it, cfg, sim);
           linha(it, r.estado, r.texto);
-          responder({ gp: 'cartaRes', ref: it.ref, tipo: it.tipo, quem: it.quem, estado: r.estado, texto: r.texto });
+          responder({ gp: 'cartaRes', ref: it.ref, tipo: it.tipo, quem: it.quem, n: r.n || 0, estado: r.estado, texto: r.texto });
           if (r.parar) parar = true;
         }
         ocupado = false; desenhar();
