@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Portal UON: abrir e aceitar processos a partir da folha
 // @namespace    gestao-processos
-// @version      3.8
+// @version      3.9
 // @description  (1) Na pesquisa aberta pelos links da folha, abre logo o processo. (2) Quando a folha confirma uma peritagem (azul), aceita o processo em "Por Confirmar": Aceitar, data e hora, "Perito" e Actualizar. (3) "Ir buscar ao portal": lê "Por Confirmar" e as fichas dos processos novos e manda-os à folha (só leitura). (4) Nos links da folha para o PORTAL principal, abre logo a ficha do processo. (5) "Enviar pelo portal": faz a carta (marcação ou pedido de elementos) a partir do modelo, carrega-a no processo e envia-a por e-mail ao segurado. Se faltar algum dado ou houver dúvida, PARA e diz o que fazer à mão. (6) "Enviar e registar" das mensagens da rota: manda ao Gestor Técnico do processo uma mensagem do PORTAL (Mensagens > Compor) com o assunto pedido pela folha. (7) Botão "E-mail" das mensagens da rota: envia a mensagem por e-mail ao segurado (e-mail da ficha), pelo e-mail normal do PORTAL, sem anexo, e confirma no arquivo. (8) Reabertura na aba PS Encerramento: lê a ficha de um processo que não está na folha (só leitura). (9) Copia também o e-mail do segurado; no "Reforço" envia para o e-mail indicado na folha.
 // @match        https://sinistros.uon.pt/Portal/*
 // @run-at       document-idle
@@ -177,7 +177,8 @@
       elem: { cat: 220, catNome: '1ª carta', ficheiro: '1ª carta segurado', assunto: 'Pedido de elementos', nome: 'pedido de elementos' },
       aviso: { nome: 'aviso ao gestor' },
       emailseg: { nome: 'e-mail ao segurado' },
-      ficha: { nome: 'ler a ficha (reabertura)' }
+      ficha: { nome: 'ler a ficha (reabertura)' },
+      cv: { nome: 'ler a CV (elementos)' }
     };
     var ocupado = false, caixa = null, linhas = {}, ordem = [], titulo = '';
 
@@ -723,6 +724,34 @@
         return { estado: 'parou', texto: e && e.message ? e.message : String(e) };
       }
     }
+    // ---- elementos da CV do segurado (caixas com visto + "Outros", um por linha): para a carta e para a folha os mostrar (v3.9)
+    async function elementosCV(it, ref, docs) {
+      if (docs.some(function (x) { return /CV Lesado/i.test(x.nome + ' ' + x.sub); })) throw new Error('o processo tem CV de lesado: as cartas deste processo fazem-se à mão');
+      var cvs = docs.filter(function (x) { return x.nome === 'WebAPP: CV Segurado'; });
+      if (!cvs.length) throw new Error('não há "WebAPP: CV Segurado" no processo');
+      if (cvs.length > 1) throw new Error('há ' + cvs.length + ' CV do segurado no processo');
+      linha(it, 'a', 'a ler a CV...');
+      var cv = await lerCV(cvs[0].id, ref);
+      if (cv.refUon !== ref) throw new Error('a CV é de outro processo (' + cv.refUon + ')');
+      if (!cv.temOutros) throw new Error('não encontrei o campo "Outros" na CV');
+      var elementos = cv.elementos.slice();
+      cv.outros.split(/\r?\n|;/).forEach(function (x) { x = x.replace(/\s+/g, ' ').trim(); if (x) elementos.push(x); });
+      if (elementos.some(function (x) { return !x; })) throw new Error('um elemento da CV está sem nome');
+      return { elementos: elementos, email: cv.email };
+    }
+    async function lerElementos(it) {
+      var ref = it.ref;
+      if (!/^\d{9}$/.test(ref)) return { estado: 'parou', texto: 'número inválido' };
+      try {
+        linha(it, 'a', 'a procurar o processo...');
+        var objId = await objIdDe(ref);
+        var docs = await lerDocumentos(objId);
+        var r = await elementosCV(it, ref, docs);
+        return { estado: 'ok', texto: r.elementos.length + ' elemento(s) na CV', elementos: r.elementos };
+      } catch (e) {
+        return { estado: 'parou', texto: e && e.message ? e.message : String(e) };
+      }
+    }
     var filaAvisos = [];
     async function correrAvisos() {
       if (ocupado) return;
@@ -731,9 +760,9 @@
         while (filaAvisos.length) {
           filaAvisos.forEach(function (q) { if (!linhas[q.it.ref + '|' + q.it.tipo]) linha(q.it, '', 'à espera'); });
           var p = filaAvisos.shift(), it = p.it;
-          var r = it.tipo === 'emailseg' ? await emailSegurado(it) : (it.tipo === 'ficha' ? await lerProcesso(it) : await avisarGestor(it));
+          var r = it.tipo === 'emailseg' ? await emailSegurado(it) : it.tipo === 'ficha' ? await lerProcesso(it) : it.tipo === 'cv' ? await lerElementos(it) : await avisarGestor(it);
           linha(it, r.estado, (it.sim && r.estado !== 'simulado' ? '[ensaio] ' : '') + r.texto);
-          p.responder({ gp: it.tipo === 'emailseg' ? 'emailRes' : (it.tipo === 'ficha' ? 'fichaRes' : 'avisoRes'), id: it.id, ref: it.ref, estado: r.estado, texto: r.texto, dados: r.dados || null });
+          p.responder({ gp: { emailseg: 'emailRes', ficha: 'fichaRes', cv: 'cvRes' }[it.tipo] || 'avisoRes', id: it.id, ref: it.ref, estado: r.estado, texto: r.texto, dados: r.dados || null, elementos: r.elementos || null });
         }
       } finally { ocupado = false; desenhar(); }
     }
@@ -754,22 +783,17 @@
         if (!M) throw new Error('não veio o texto desta carta da folha');
         var assuntos = [tp.assunto.toLowerCase(), M.assuntoEmail.toLowerCase()];
         var ja = arq.filter(function (x) { var a = x.assunto.toLowerCase(); return assuntos.some(function (s) { return a.indexOf(s) === 0; }); })[0];
-        if (ja) throw new Error('já foi enviado um e-mail "' + ja.assunto + '" em ' + ja.data.slice(0, 10) + ' — confirme e marque "Já enviada" à mão');
+        if (ja && !it.reenvio) throw new Error('já foi enviado um e-mail "' + ja.assunto + '" em ' + ja.data.slice(0, 10) + ' — confirme e marque "Já enviada" à mão');
         var hoje = docs.filter(function (x) { return x.sub === tp.catNome && x.data.indexOf(hojeTxt()) === 0; })[0];
         if (hoje) throw new Error('já há uma "' + tp.catNome + '" carregada hoje neste processo');
         var email = fi.email, elementos = [];
         if (it.tipo === 'elem') {
-          if (docs.some(function (x) { return /CV Lesado/i.test(x.nome + ' ' + x.sub); })) throw new Error('o processo tem CV de lesado: as cartas deste processo fazem-se à mão');
-          var cvs = docs.filter(function (x) { return x.nome === 'WebAPP: CV Segurado'; });
-          if (!cvs.length) throw new Error('não há "WebAPP: CV Segurado" no processo');
-          if (cvs.length > 1) throw new Error('há ' + cvs.length + ' CV do segurado no processo');
-          linha(it, 'a', 'a ler a CV...');
-          var cv = await lerCV(cvs[0].id, ref);
-          if (cv.refUon !== ref) throw new Error('a CV é de outro processo (' + cv.refUon + ')');
-          if (!cv.temOutros) throw new Error('não encontrei o campo "Outros" na CV');
-          elementos = cv.elementos.slice();
-          cv.outros.split(/\r?\n|;/).forEach(function (x) { x = x.replace(/\s+/g, ' ').trim(); if (x) elementos.push(x); });
-          if (elementos.some(function (x) { return !x; })) throw new Error('um elemento da CV está sem nome');
+          var cv = await elementosCV(it, ref, docs);
+          elementos = cv.elementos;
+          if (Array.isArray(it.elementos)) {   // lista escolhida na folha (tirou ou acrescentou elementos)
+            elementos = it.elementos.map(function (x) { return String(x == null ? '' : x).replace(/\s+/g, ' ').trim(); }).filter(Boolean);
+            if (!elementos.length) throw new Error('a lista de elementos escolhida na folha está vazia');
+          }
           if (!elementos.length) throw new Error('a CV não tem elementos assinalados');
           if (cv.email) email = cv.email;
         }
@@ -836,8 +860,8 @@
       if (!ORIGEM_FOLHA.test(ev.origin) || !ev.data || !ev.data.gp) return;
       var fonte = ev.source, origem = ev.origin, d = ev.data;
       var responder = function (o) { try { fonte.postMessage(o, origem); } catch (e) {} };
-      if (d.gp === 'olaCartas') { responder({ gp: ocupado ? 'cartasOcupado' : 'cartasPronto' }); return; }
-      if (d.gp === 'olaAviso') { responder({ gp: 'avisoPronto', v: 38 }); return; }
+      if (d.gp === 'olaCartas') { responder({ gp: ocupado ? 'cartasOcupado' : 'cartasPronto', v: 39 }); return; }
+      if (d.gp === 'olaAviso') { responder({ gp: 'avisoPronto', v: 39 }); return; }
       if (d.gp === 'aviso') {
         var av = { id: d.id, ref: String(d.ref || ''), tipo: 'aviso', assunto: String(d.assunto || ''), sim: !!d.sim };
         if (filaAvisos.some(function (q) { return q.it.ref === av.ref && q.it.tipo === 'aviso'; }) || (linhas[av.ref + '|aviso'] && linhas[av.ref + '|aviso'].estado === 'a')) { responder({ gp: 'avisoRes', id: av.id, ref: av.ref, estado: 'parou', texto: 'este processo já está a ser tratado' }); return; }
@@ -861,8 +885,15 @@
         correrAvisos();
         return;
       }
+      if (d.gp === 'cv') {   // v3.9: elementos da CV, para a folha os mostrar (só leitura)
+        var cq = { id: d.id, ref: String(d.ref || ''), tipo: 'cv', sim: false };
+        filaAvisos.push({ it: cq, responder: responder });
+        responder({ gp: 'cvAceite', id: cq.id });
+        correrAvisos();
+        return;
+      }
       if (d.gp !== 'cartas' || ocupado) return;
-      var itens = (d.itens || []).filter(function (x) { return x && TIPOS[x.tipo] && x.tipo !== 'aviso' && x.tipo !== 'emailseg' && x.tipo !== 'ficha'; }), sim = !!d.sim;
+      var itens = (d.itens || []).filter(function (x) { return x && TIPOS[x.tipo] && x.tipo !== 'aviso' && x.tipo !== 'emailseg' && x.tipo !== 'ficha' && x.tipo !== 'cv'; }), sim = !!d.sim;
       var cfg = { perito: String(d.perito || '').trim(), telemovel: String(d.telemovel || '').trim(), modelos: d.modelos || {} };
       if (!d.modelos) {   // folha antiga (Code.gs sem as folhas das cartas): não se faz nada
         titulo = 'Enviar cartas pelo portal'; linhas = {}; ordem = [];
