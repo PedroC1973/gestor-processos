@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Portal UON: abrir e aceitar processos a partir da folha
 // @namespace    gestao-processos
-// @version      3.12
+// @version      3.13
 // @description  (1) Na pesquisa aberta pelos links da folha, abre logo o processo. (2) Quando a folha confirma uma peritagem (azul), aceita o processo em "Por Confirmar": Aceitar, data e hora, "Perito" e Actualizar. (3) "Ir buscar ao portal": lê "Por Confirmar" e as fichas dos processos novos e manda-os à folha (só leitura). (4) Nos links da folha para o PORTAL principal, abre logo a ficha do processo. (5) "Enviar pelo portal": faz a carta (marcação ou pedido de elementos) a partir do modelo, carrega-a no processo e envia-a por e-mail ao segurado. Se faltar algum dado ou houver dúvida, PARA e diz o que fazer à mão. (6) "Enviar e registar" das mensagens da rota: manda ao Gestor Técnico do processo uma mensagem do PORTAL (Mensagens > Compor) com o assunto pedido pela folha. (7) Botão "E-mail" das mensagens da rota: envia a mensagem por e-mail ao segurado (e-mail da ficha), pelo e-mail normal do PORTAL, sem anexo, e confirma no arquivo. (8) Reabertura na aba PS Encerramento: lê a ficha de um processo que não está na folha (só leitura). (9) Copia também o e-mail do segurado; no "Reforço" envia para o e-mail indicado na folha.
 // @match        https://sinistros.uon.pt/Portal/*
 // @run-at       document-idle
@@ -918,6 +918,9 @@
             linha(it, 'a', 'a preparar a carta...');
           } else if (cv.email) email = cv.email;
         }
+        // v3.13: sem e-mail válido no PORTAL (ficha/CV), vai o que está na folha (só cartas ao segurado)
+        var daFolha = '';
+        if (!les && !emails(email) && emails(it.emailFolha)) { email = it.emailFolha; daFolha = ' (e-mail da folha)'; }
         // dados todos, ou pára
         var falta = [];
         if (!fi.segurado) falta.push('nome do segurado');
@@ -979,14 +982,14 @@
         fase = 'email';
         linha(it, 'a', sim ? 'a preencher o e-mail (ensaio)...' : 'carta carregada; a enviar o e-mail para ' + email + '...');
         var r = await enviarEmail(objId, tp, dados, sim);
-        if (r === 'simulado') return { estado: 'simulado', texto: 'ENSAIO ok: carta feita e e-mail preenchido para ' + email + ' (nada carregado nem enviado)' };
+        if (r === 'simulado') return { estado: 'simulado', texto: 'ENSAIO ok: carta feita e e-mail preenchido para ' + email + daFolha + ' (nada carregado nem enviado)' };
         fase = 'verificar';
         linha(it, 'a', 'enviado; a confirmar no arquivo...');
         await pausa(2000);
         var arq2 = await lerArquivo(objId);
         var noArq = arq2.some(function (x) { return x.assunto === dados.assunto && x.para.indexOf(lista[0]) >= 0 && x.data.indexOf(hojeTxt()) === 0 && /true/i.test(x.enviado); });
         if (!noArq) return { estado: 'verificar', texto: 'o PORTAL disse "enviado" mas não aparece no Arquivo Emails Enviados: verificar à mão', parar: true };
-        return { estado: 'ok', texto: 'ENVIADA para ' + email };
+        return { estado: 'ok', texto: 'ENVIADA para ' + email + daFolha };
       } catch (e) {
         var m = e && e.message ? e.message : String(e);
         if (fase === 'dados') return { estado: 'parou', texto: 'PAROU (fazer à mão): ' + m };
@@ -1000,8 +1003,8 @@
       if (!ORIGEM_FOLHA.test(ev.origin) || !ev.data || !ev.data.gp) return;
       var fonte = ev.source, origem = ev.origin, d = ev.data;
       var responder = function (o) { try { fonte.postMessage(o, origem); } catch (e) {} };
-      if (d.gp === 'olaCartas') { responder({ gp: ocupado ? 'cartasOcupado' : 'cartasPronto', v: 312 }); return; }
-      if (d.gp === 'olaAviso') { responder({ gp: 'avisoPronto', v: 312 }); return; }
+      if (d.gp === 'olaCartas') { responder({ gp: ocupado ? 'cartasOcupado' : 'cartasPronto', v: 313 }); return; }
+      if (d.gp === 'olaAviso') { responder({ gp: 'avisoPronto', v: 313 }); return; }
       if (d.gp === 'aviso') {
         var av = { id: d.id, ref: String(d.ref || ''), tipo: 'aviso', assunto: String(d.assunto || ''), sim: !!d.sim };
         if (filaAvisos.some(function (q) { return q.it.ref === av.ref && q.it.tipo === 'aviso'; }) || (linhas[av.ref + '|aviso'] && linhas[av.ref + '|aviso'].estado === 'a')) { responder({ gp: 'avisoRes', id: av.id, ref: av.ref, estado: 'parou', texto: 'este processo já está a ser tratado' }); return; }
@@ -1043,7 +1046,7 @@
       if (d.gp !== 'cartas' || ocupado) return;
       var itens = (d.itens || []).filter(function (x) { return x && ['marc', 'elem', 'elemLes'].indexOf(x.tipo) >= 0; }).map(function (x) {
         return { ref: String(x.ref || ''), tipo: x.tipo, elementos: x.elementos, elemCV: x.elemCV, reenvio: !!x.reenvio, quem: x.tipo === 'elem' ? 'Segurado' : '',
-                 n: Number(x.n) > 1 ? Math.floor(Number(x.n)) : 0, cvId: x.cvId ? String(x.cvId) : '' };
+                 n: Number(x.n) > 1 ? Math.floor(Number(x.n)) : 0, cvId: x.cvId ? String(x.cvId) : '', emailFolha: String(x.emailFolha || '') };
       }), sim = !!d.sim;
       var cfg = { perito: String(d.perito || '').trim(), telemovel: String(d.telemovel || '').trim(), modelos: d.modelos || {} };
       if (!d.modelos) {   // folha antiga (Code.gs sem as folhas das cartas): não se faz nada
