@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Portal UON: abrir e aceitar processos a partir da folha
 // @namespace    gestao-processos
-// @version      3.14
+// @version      3.15
 // @description  (1) Na pesquisa aberta pelos links da folha, abre logo o processo. (2) Quando a folha confirma uma peritagem (azul), aceita o processo em "Por Confirmar": Aceitar, data e hora, "Perito" e Actualizar. (3) "Ir buscar ao portal": lê "Por Confirmar" e as fichas dos processos novos e manda-os à folha (só leitura). (4) Nos links da folha para o PORTAL principal, abre logo a ficha do processo. (5) "Enviar pelo portal": faz a carta (marcação ou pedido de elementos) a partir do modelo, carrega-a no processo e envia-a por e-mail ao segurado. Se faltar algum dado ou houver dúvida, PARA e diz o que fazer à mão. (6) "Enviar e registar" das mensagens da rota: manda ao Gestor Técnico do processo uma mensagem do PORTAL (Mensagens > Compor) com o assunto pedido pela folha. (7) Botão "E-mail" das mensagens da rota: envia a mensagem por e-mail ao segurado (e-mail da ficha), pelo e-mail normal do PORTAL, sem anexo, e confirma no arquivo. (8) Reabertura na aba PS Encerramento: lê a ficha de um processo que não está na folha (só leitura). (9) Copia também o e-mail do segurado; no "Reforço" envia para o e-mail indicado na folha. (10) Separador "Enviar email" da folha: lê os e-mails do segurado e dos lesados (ficha e CV) e envia o e-mail escrito na folha.
 // @match        https://sinistros.uon.pt/Portal/*
 // @run-at       document-idle
@@ -731,7 +731,7 @@
             out.push({ papel: todas[i].papel, nome: todas[i].papel === 'Lesado' ? n : fi.segurado, email: cv.email });
           } catch (e) { notas.push('não li uma CV do ' + todas[i].papel.toLowerCase() + ' (' + (e && e.message ? e.message : e) + ')'); }
         }
-        return { estado: 'ok', texto: 'e-mails lidos', dados: { ref: it.ref, contactos: out, nota: notas.join('; ') } };
+        return { estado: 'ok', texto: 'e-mails lidos', dados: { ref: it.ref, refSeguradora: fi.refSeguradora || '', contactos: out, nota: notas.join('; ') } };
       } catch (e) {
         return { estado: 'parou', texto: e && e.message ? e.message : String(e) };
       }
@@ -1036,8 +1036,8 @@
       if (!ORIGEM_FOLHA.test(ev.origin) || !ev.data || !ev.data.gp) return;
       var fonte = ev.source, origem = ev.origin, d = ev.data;
       var responder = function (o) { try { fonte.postMessage(o, origem); } catch (e) {} };
-      if (d.gp === 'olaCartas') { responder({ gp: ocupado ? 'cartasOcupado' : 'cartasPronto', v: 314 }); return; }
-      if (d.gp === 'olaAviso') { responder({ gp: 'avisoPronto', v: 314 }); return; }
+      if (d.gp === 'olaCartas') { responder({ gp: ocupado ? 'cartasOcupado' : 'cartasPronto', v: 315 }); return; }
+      if (d.gp === 'olaAviso') { responder({ gp: 'avisoPronto', v: 315 }); return; }
       if (d.gp === 'aviso') {
         var av = { id: d.id, ref: String(d.ref || ''), tipo: 'aviso', assunto: String(d.assunto || ''), sim: !!d.sim };
         if (filaAvisos.some(function (q) { return q.it.ref === av.ref && q.it.tipo === 'aviso'; }) || (linhas[av.ref + '|aviso'] && linhas[av.ref + '|aviso'].estado === 'a')) { responder({ gp: 'avisoRes', id: av.id, ref: av.ref, estado: 'parou', texto: 'este processo já está a ser tratado' }); return; }
