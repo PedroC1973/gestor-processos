@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Portal UON: abrir e aceitar processos a partir da folha
 // @namespace    gestao-processos
-// @version      3.11
+// @version      3.12
 // @description  (1) Na pesquisa aberta pelos links da folha, abre logo o processo. (2) Quando a folha confirma uma peritagem (azul), aceita o processo em "Por Confirmar": Aceitar, data e hora, "Perito" e Actualizar. (3) "Ir buscar ao portal": lê "Por Confirmar" e as fichas dos processos novos e manda-os à folha (só leitura). (4) Nos links da folha para o PORTAL principal, abre logo a ficha do processo. (5) "Enviar pelo portal": faz a carta (marcação ou pedido de elementos) a partir do modelo, carrega-a no processo e envia-a por e-mail ao segurado. Se faltar algum dado ou houver dúvida, PARA e diz o que fazer à mão. (6) "Enviar e registar" das mensagens da rota: manda ao Gestor Técnico do processo uma mensagem do PORTAL (Mensagens > Compor) com o assunto pedido pela folha. (7) Botão "E-mail" das mensagens da rota: envia a mensagem por e-mail ao segurado (e-mail da ficha), pelo e-mail normal do PORTAL, sem anexo, e confirma no arquivo. (8) Reabertura na aba PS Encerramento: lê a ficha de um processo que não está na folha (só leitura). (9) Copia também o e-mail do segurado; no "Reforço" envia para o e-mail indicado na folha.
 // @match        https://sinistros.uon.pt/Portal/*
 // @run-at       document-idle
@@ -179,7 +179,9 @@
       aviso: { nome: 'aviso ao gestor' },
       emailseg: { nome: 'e-mail ao segurado' },
       ficha: { nome: 'ler a ficha (reabertura)' },
-      cv: { nome: 'ler a CV (elementos)' }
+      cv: { nome: 'ler a CV (elementos)' },
+      psler: { nome: 'PS de encerramento: ler os dados' },
+      pscar: { cat: 224, catNome: 'PS sem correcção', ficheiro: 'PS encerramento', ext: '.docx', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', nome: 'PS de encerramento' }
     };
     var ocupado = false, caixa = null, linhas = {}, ordem = [], titulo = '';
 
@@ -196,7 +198,7 @@
       ordem.forEach(function (k) {
         var x = linhas[k];
         h += '<div style="margin-top:4px;color:' + (cores[x.estado] || '#333') + '">' + esc(x.ref) + ' &middot; ' + esc(TIPOS[x.tipo].nome + (x.quem ? ' (' + x.quem + ')' : '')) + ' &middot; ' + esc(x.texto) +
-             (x.pdf ? ' <a href="' + x.pdf + '" target="_blank">ver carta</a>' : '') + '</div>';
+             (x.pdf ? ' <a href="' + x.pdf + '" target="_blank"' + (x.nomeFich ? ' download="' + esc(x.nomeFich) + '"' : '') + '>' + (x.ver || 'ver carta') + '</a>' : '') + '</div>';
       });
       if (!ocupado) h += '<div style="margin-top:6px"><button id="gpCartasFechar">Fechar</button></div>';
       caixa.innerHTML = h;
@@ -208,7 +210,7 @@
       if (!linhas[k]) { linhas[k] = { ref: it.ref, tipo: it.tipo }; ordem.push(k); }
       if (it.quem) linhas[k].quem = it.quem;
       linhas[k].estado = estado; linhas[k].texto = texto;
-      if (extra && extra.pdf) linhas[k].pdf = extra.pdf;
+      if (extra && extra.pdf) { linhas[k].pdf = extra.pdf; linhas[k].ver = extra.ver; linhas[k].nomeFich = extra.nomeFich; }
       desenhar();
     }
 
@@ -496,9 +498,10 @@
         var bt = Array.prototype.filter.call(d.querySelectorAll('input[type=submit],button'), function (b) { return /^Enviar$/i.test((b.value || b.textContent || '').trim()); })[0];
         if (!bt) throw new Error('não encontrei o botão Enviar do carregamento');
         var dt = new w.DataTransfer();
-        dt.items.add(new w.File([bytes], tp.ficheiro + '.pdf', { type: 'application/pdf' }));
+        dt.items.add(new w.File([bytes], tp.ficheiro + (tp.ext || '.pdf'), { type: tp.mime || 'application/pdf' }));
         inp.files = dt.files;
         if (!inp.files.length) throw new Error('o ficheiro não ficou no formulário');
+        if (tp.ext && inp.accept && inp.accept.toLowerCase().split(/\s*,\s*/).indexOf(tp.ext) < 0 && !/\*\/\*|wordprocessingml/.test(inp.accept)) throw new Error('o formulário não aceita ficheiros ' + tp.ext + ' (só ' + inp.accept + ')');
         if (sim) return;
         var n0 = f._cargas; bt.click();
         var sub = await depoisDeCarregar(f, n0, function (d2) {
@@ -728,6 +731,77 @@
         return { estado: 'parou', texto: e && e.message ? e.message : String(e) };
       }
     }
+    // ---- PS de encerramento (v3.12): 1.º "psler" lê a ficha, o Gestor Técnico e os documentos; a folha faz o Word; 2.º "pscar" carrega-o.
+    // Um PS de encerramento já carregado desde a Data SMS (it.desde) nunca se repete.
+    async function lerGestor(objId, ref) {
+      var f = moldura();
+      try {
+        var g = await abrir(f, '/Portal/Mensagens/Mensagem.aspx?masterobjid=' + objId, function (d) {
+          if (!d.getElementById('ucMensagem_lnkProcesso') || !d.querySelector('[id^=ucMensagem_dgintervenientes_chkEnviar_]')) return null;
+          return { proc: txt(d.getElementById('ucMensagem_lnkProcesso')), nomes: Array.prototype.map.call(d.querySelectorAll('[id^=ucMensagem_dgintervenientes_chkEnviar_]'), function (c) {
+            var m = /^gestor t[eé]cnico\s*:(.*)$/i.exec(txt(c.closest('tr')));
+            return m ? m[1].replace(/\S+@\S+/g, '').replace(/\s+/g, ' ').trim() : null;
+          }).filter(function (x) { return x !== null; }) };
+        }, 30000, 'a lista de intervenientes (Mensagens > Compor) não abriu');
+        if (g.proc.indexOf(ref) !== 0) throw new Error('os intervenientes são de outro processo (' + g.proc + ')');
+        if (g.nomes.length !== 1) throw new Error(g.nomes.length ? 'há ' + g.nomes.length + ' Gestores Técnicos no processo' : 'o processo não tem Gestor Técnico');
+        if (!g.nomes[0]) throw new Error('o Gestor Técnico não tem nome');
+        return g.nomes[0];
+      } finally { f.remove(); }
+    }
+    function psExistente(docs, desde) {
+      return docs.filter(function (x) {
+        if (!/^\s*ps[\s_-]*(de\s+)?encerramento/i.test(x.nome)) return false;
+        var m = /^(\d{2})\/(\d{2})\/(\d{4})/.exec(x.data);
+        return !m || !desde || m[3] + '-' + m[2] + '-' + m[1] >= desde;
+      })[0] || null;
+    }
+    function psJaExiste(x) { return { estado: 'existe', texto: 'já há um "' + x.nome + '" de ' + String(x.data || '').slice(0, 10) + ' neste processo: não carreguei outro' }; }
+    async function psLer(it) {
+      var ref = it.ref;
+      if (!/^\d{9}$/.test(ref)) return { estado: 'parou', texto: 'número inválido' };
+      try {
+        linha(it, 'a', 'a procurar o processo...');
+        var objId = await objIdDe(ref);
+        linha(it, 'a', 'a ver os documentos e a ficha...');
+        var ja = psExistente(await lerDocumentos(objId), it.desde);
+        if (ja) return psJaExiste(ja);
+        var fi = await lerFichaCompleta(objId), gestor = await lerGestor(objId, ref), falta = [];
+        if (!fi.segurado) falta.push('nome do segurado');
+        if (!fi.seguradora) falta.push('seguradora (Outra faturação / Cliente Entidade)');
+        if (!fi.refSeguradora) falta.push('refª da seguradora');
+        if (!fi.apolice) falta.push('apólice');
+        if (falta.length) throw new Error('faltam dados: ' + falta.join(', '));
+        return { estado: 'ok', texto: 'dados lidos', dados: { ref: ref, objId: objId, segurado: fi.segurado, seguradora: fi.seguradora, refSeguradora: fi.refSeguradora, apolice: fi.apolice, gestor: gestor } };
+      } catch (e) {
+        return { estado: 'parou', texto: (e && e.message ? e.message : String(e)) + '. Nada foi carregado' };
+      }
+    }
+    async function psCarregar(it) {
+      var tp = TIPOS.pscar, sim = !!it.sim, fase = 'dados';
+      if (!/^\d{9}$/.test(it.ref) || !/^\d+$/.test(it.objId) || !it.b64) return { estado: 'parou', texto: 'pedido inválido' };
+      try {
+        var bytes = bytesDe(it.b64);
+        if (bytes.length < 1000 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) throw new Error('o Word não veio completo da folha');
+        linha(it, 'a', 'a confirmar os documentos do processo...', { pdf: URL.createObjectURL(new Blob([bytes], { type: tp.mime })), ver: 'abrir o Word', nomeFich: tp.ficheiro + ' ' + it.ref + tp.ext });
+        var ja = psExistente(await lerDocumentos(it.objId), it.desde);
+        if (ja) return psJaExiste(ja);
+        fase = 'carregar';
+        linha(it, 'a', sim ? 'a preparar o carregamento (ensaio)...' : 'a carregar no processo...');
+        await carregar(it.objId, tp, bytes, sim);
+        if (sim) return { estado: 'simulado', texto: 'ENSAIO ok: Word feito e formulário preparado (nada carregado)' };
+        fase = 'verificar';
+        linha(it, 'a', 'carregado; a confirmar na lista de documentos...');
+        await pausa(1500);
+        var ok = (await lerDocumentos(it.objId)).some(function (x) { return x.nome === tp.ficheiro && x.data.indexOf(hojeTxt()) === 0; });
+        if (!ok) return { estado: 'verificar', texto: 'o PORTAL disse "inserido com sucesso" mas o PS não aparece nos documentos: verificar à mão (não repetir aqui)' };
+        return { estado: 'ok', texto: 'PS carregado' };
+      } catch (e) {
+        var m = e && e.message ? e.message : String(e);
+        if (fase === 'dados' || sim) return { estado: 'parou', texto: m + '. Nada foi carregado' };
+        return { estado: 'verificar', texto: 'PAROU ao carregar o PS (' + m + '): ver nos documentos do processo se ficou carregado. Não repetir sem ver' };
+      }
+    }
     // ---- CV do segurado e dos lesados (v3.10): caixas com visto + "Outros" (um por linha); nos lesados também nome, interlocutor, morada e e-mail
     function cvsDe(docs) {
       return { seg: docs.filter(function (x) { return x.nome === 'WebAPP: CV Segurado'; }), les: docs.filter(function (x) { return x.nome === 'WebAPP: CV Lesado'; }) };
@@ -781,9 +855,9 @@
         while (filaAvisos.length) {
           filaAvisos.forEach(function (q) { if (!linhas[q.it.ref + '|' + q.it.tipo]) linha(q.it, '', 'à espera'); });
           var p = filaAvisos.shift(), it = p.it;
-          var r = it.tipo === 'emailseg' ? await emailSegurado(it) : it.tipo === 'ficha' ? await lerProcesso(it) : it.tipo === 'cv' ? await lerElementos(it) : await avisarGestor(it);
+          var r = it.tipo === 'emailseg' ? await emailSegurado(it) : it.tipo === 'ficha' ? await lerProcesso(it) : it.tipo === 'cv' ? await lerElementos(it) : it.tipo === 'psler' ? await psLer(it) : it.tipo === 'pscar' ? await psCarregar(it) : await avisarGestor(it);
           linha(it, r.estado, (it.sim && r.estado !== 'simulado' ? '[ensaio] ' : '') + r.texto);
-          p.responder({ gp: { emailseg: 'emailRes', ficha: 'fichaRes', cv: 'cvRes' }[it.tipo] || 'avisoRes', id: it.id, ref: it.ref, estado: r.estado, texto: r.texto, dados: r.dados || null, elementos: r.elementos || null, cvs: r.cvs || null });
+          p.responder({ gp: { emailseg: 'emailRes', ficha: 'fichaRes', cv: 'cvRes', psler: 'psRes', pscar: 'psRes' }[it.tipo] || 'avisoRes', id: it.id, ref: it.ref, estado: r.estado, texto: r.texto, dados: r.dados || null, elementos: r.elementos || null, cvs: r.cvs || null });
         }
       } finally { ocupado = false; desenhar(); }
     }
@@ -926,8 +1000,8 @@
       if (!ORIGEM_FOLHA.test(ev.origin) || !ev.data || !ev.data.gp) return;
       var fonte = ev.source, origem = ev.origin, d = ev.data;
       var responder = function (o) { try { fonte.postMessage(o, origem); } catch (e) {} };
-      if (d.gp === 'olaCartas') { responder({ gp: ocupado ? 'cartasOcupado' : 'cartasPronto', v: 311 }); return; }
-      if (d.gp === 'olaAviso') { responder({ gp: 'avisoPronto', v: 311 }); return; }
+      if (d.gp === 'olaCartas') { responder({ gp: ocupado ? 'cartasOcupado' : 'cartasPronto', v: 312 }); return; }
+      if (d.gp === 'olaAviso') { responder({ gp: 'avisoPronto', v: 312 }); return; }
       if (d.gp === 'aviso') {
         var av = { id: d.id, ref: String(d.ref || ''), tipo: 'aviso', assunto: String(d.assunto || ''), sim: !!d.sim };
         if (filaAvisos.some(function (q) { return q.it.ref === av.ref && q.it.tipo === 'aviso'; }) || (linhas[av.ref + '|aviso'] && linhas[av.ref + '|aviso'].estado === 'a')) { responder({ gp: 'avisoRes', id: av.id, ref: av.ref, estado: 'parou', texto: 'este processo já está a ser tratado' }); return; }
@@ -958,8 +1032,16 @@
         correrAvisos();
         return;
       }
+      if (d.gp === 'psler' || d.gp === 'pscar') {   // v3.12: PS de encerramento
+        var ps = { id: d.id, ref: String(d.ref || ''), tipo: d.gp, desde: String(d.desde || ''), objId: String(d.objId || ''), b64: String(d.b64 || ''), sim: !!d.sim };
+        if (filaAvisos.some(function (q) { return q.it.ref === ps.ref && q.it.tipo === ps.tipo; }) || (linhas[ps.ref + '|' + ps.tipo] && linhas[ps.ref + '|' + ps.tipo].estado === 'a')) { responder({ gp: 'psRes', id: ps.id, ref: ps.ref, estado: 'parou', texto: 'este processo já está a ser tratado' }); return; }
+        filaAvisos.push({ it: ps, responder: responder });
+        responder({ gp: 'psAceite', id: ps.id });
+        correrAvisos();
+        return;
+      }
       if (d.gp !== 'cartas' || ocupado) return;
-      var itens = (d.itens || []).filter(function (x) { return x && TIPOS[x.tipo] && x.tipo !== 'aviso' && x.tipo !== 'emailseg' && x.tipo !== 'ficha' && x.tipo !== 'cv'; }).map(function (x) {
+      var itens = (d.itens || []).filter(function (x) { return x && ['marc', 'elem', 'elemLes'].indexOf(x.tipo) >= 0; }).map(function (x) {
         return { ref: String(x.ref || ''), tipo: x.tipo, elementos: x.elementos, elemCV: x.elemCV, reenvio: !!x.reenvio, quem: x.tipo === 'elem' ? 'Segurado' : '',
                  n: Number(x.n) > 1 ? Math.floor(Number(x.n)) : 0, cvId: x.cvId ? String(x.cvId) : '' };
       }), sim = !!d.sim;
