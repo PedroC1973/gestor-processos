@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Portal UON: abrir e aceitar processos a partir da folha
 // @namespace    gestao-processos
-// @version      3.15
-// @description  (1) Na pesquisa aberta pelos links da folha, abre logo o processo. (2) Quando a folha confirma uma peritagem (azul), aceita o processo em "Por Confirmar": Aceitar, data e hora, "Perito" e Actualizar. (3) "Ir buscar ao portal": lê "Por Confirmar" e as fichas dos processos novos e manda-os à folha (só leitura). (4) Nos links da folha para o PORTAL principal, abre logo a ficha do processo. (5) "Enviar pelo portal": faz a carta (marcação ou pedido de elementos) a partir do modelo, carrega-a no processo e envia-a por e-mail ao segurado. Se faltar algum dado ou houver dúvida, PARA e diz o que fazer à mão. (6) "Enviar e registar" das mensagens da rota: manda ao Gestor Técnico do processo uma mensagem do PORTAL (Mensagens > Compor) com o assunto pedido pela folha. (7) Botão "E-mail" das mensagens da rota: envia a mensagem por e-mail ao segurado (e-mail da ficha), pelo e-mail normal do PORTAL, sem anexo, e confirma no arquivo. (8) Reabertura na aba PS Encerramento: lê a ficha de um processo que não está na folha (só leitura). (9) Copia também o e-mail do segurado; no "Reforço" envia para o e-mail indicado na folha. (10) Separador "Enviar email" da folha: lê os e-mails do segurado e dos lesados (ficha e CV) e envia o e-mail escrito na folha.
+// @version      3.16
+// @description  (1) Na pesquisa aberta pelos links da folha, abre logo o processo. (2) Quando a folha confirma uma peritagem (azul), aceita o processo em "Por Confirmar": Aceitar, data e hora, "Perito" e Actualizar. (3) "Ir buscar ao portal": lê "Por Confirmar" e as fichas dos processos novos e manda-os à folha (só leitura). (4) Nos links da folha para o PORTAL principal, abre logo a ficha do processo. (5) "Enviar pelo portal": faz a carta (marcação ou pedido de elementos) a partir do modelo, carrega-a no processo e envia-a por e-mail ao segurado. Se faltar algum dado ou houver dúvida, PARA e diz o que fazer à mão. (6) "Enviar e registar" das mensagens da rota: manda ao Gestor Técnico do processo uma mensagem do PORTAL (Mensagens > Compor) com o assunto pedido pela folha. (7) Botão "E-mail" das mensagens da rota: envia a mensagem por e-mail ao segurado (e-mail da ficha), pelo e-mail normal do PORTAL, sem anexo, e confirma no arquivo. (8) Reabertura na aba PS Encerramento: lê a ficha de um processo que não está na folha (só leitura). (9) Copia também o e-mail do segurado; no "Reforço" envia para o e-mail indicado na folha. (10) Separador "Enviar email" da folha: lê os e-mails do segurado e dos lesados (ficha e CV) e envia o e-mail escrito na folha. (11) Na Confirmação de Vistoria, botão "Ler antes de assinar": mostra o documento em ecrã inteiro para o segurado ler (só leitura).
 // @match        https://sinistros.uon.pt/Portal/*
 // @run-at       document-idle
 // @grant        none
@@ -1275,6 +1275,134 @@
       if (k4.length === 1) location.replace(location.origin + '/Portal/base/MasterWindow2.aspx?objId=' + k4[0]);
     }, 300);
     return;
+  }
+
+  // ------------------------------------------------------------ 6) Confirmação de Vistoria (v3.16): "Ler antes de assinar"
+  // Mostra em ecrã inteiro o que está escrito no formulário, para o segurado ler antes de assinar. Só lê o que está no ecrã:
+  // não grava rascunho, não envia, não altera campos e não usa a rede. (O site bloqueia PDF em moldura: por isso é desenhado na página.)
+  if (/DynamicFormsVue\.aspx$/i.test(path)) iniciarPreviaCV();
+  function iniciarPreviaCV() {
+    var AZUL = '#1F3864', botao = null;
+    function limpo(s) { return String(s || '').replace(/\s+/g, ' ').trim(); }
+    function lista(raiz, sel) { return Array.prototype.slice.call(raiz.querySelectorAll(sel)); }
+    function botaoEnviar() {
+      return lista(document, 'button').filter(function (b) { return /^ENVIAR CV$/i.test(limpo(b.textContent)); })[0] || null;
+    }
+    function escondido(e) {   // escondido por si; um separador inativo não conta
+      for (; e && !(e.classList && e.classList.contains('tab-pane')); e = e.parentElement) if (e.style && e.style.display === 'none') return true;
+      return false;
+    }
+    function valorDe(c) {     // valor de um campo simples ou de uma célula da tabela
+      var m = c.querySelector('.multiselect');
+      if (m) {
+        var tags = lista(m, '.multiselect__tag'), um = m.querySelector('.multiselect__single');
+        return tags.length ? tags.map(function (t) { return limpo(t.textContent); }).join(', ') : limpo(um && um.textContent);
+      }
+      var s = c.querySelector('select');
+      if (s) return s.selectedIndex < 0 || !s.value ? '' : limpo(s.options[s.selectedIndex].text);
+      var i = c.querySelector('textarea, input:not([type=file]):not([type=hidden])');
+      if (i) return String(i.value || '').trim();
+      return lista(c, 'span, p, div').filter(function (x) { return !x.children.length; }).map(function (x) { return limpo(x.textContent); }).filter(Boolean).join(' ');
+    }
+    function desenhada(cv) {
+      try {
+        var p = cv.getContext('2d').getImageData(0, 0, cv.width, cv.height).data;
+        for (var i = 4; i < p.length; i += 4) if (p[i] !== p[0] || p[i + 1] !== p[1] || p[i + 2] !== p[2] || p[i + 3] !== p[3]) return true;
+      } catch (e) {}
+      return false;
+    }
+    function lerFormulario() {
+      var out = [];
+      lista(document, '.d-contentTitle, .legacy-field-layout').forEach(function (e) {
+        if (escondido(e)) return;
+        if (e.classList.contains('d-contentTitle')) { out.push({ t: 'titulo', nome: limpo(e.textContent) }); return; }
+        if (e.parentElement && e.parentElement.closest('.legacy-field-layout')) return;
+        var lb = e.querySelector('label.text-label-control'), nome = limpo(lb && lb.textContent), obrig = /\*$/.test(nome);
+        nome = nome.replace(/\s*\*$/, '');
+        var ctl = lb && lb.parentElement === e ? lb.nextElementSibling : e;
+        if (!ctl) return;
+        var cv = ctl.querySelector('canvas');
+        if (cv) { out.push({ t: 'assinatura', nome: nome, canvas: desenhada(cv) ? cv : null }); return; }
+        if (ctl.querySelector('.Dynamic-sheet-wrapper') || ctl.classList.contains('Dynamic-sheet-wrapper')) {
+          out.push({ t: 'tabela', nome: nome, linhas: lista(ctl, '.Dynamic-sheet.ds-card').map(function (l) {
+            return lista(l, '.ds-grow').map(function (c) {
+              var r = c.querySelector('label'), cel = r ? r.nextElementSibling : c;
+              return { nome: limpo(r && r.textContent).replace(/\s*\*$/, ''), valor: cel ? valorDe(cel) : '' };
+            });
+          }).filter(function (l) { return l.some(function (c) { return c.valor; }); }) });
+          return;
+        }
+        var op = lista(ctl, 'input[type=checkbox], input[type=radio]');
+        if (op.length) {
+          out.push({ t: 'opcoes', nome: nome, obrig: obrig, varias: op[0].type === 'checkbox', valores: op.filter(function (o) { return o.checked; }).map(function (o) {
+            var l = lista(ctl, 'label').filter(function (x) { return x.htmlFor === o.id; })[0];
+            return limpo((l || o.parentElement).textContent);
+          }) });
+          return;
+        }
+        out.push({ t: 'campo', nome: nome, obrig: obrig, valor: valorDe(ctl) });
+      });
+      return out;
+    }
+    function abrir() {
+      var dados = lerFormulario(), D = document;
+      try { if (window.top !== window && window.top.document.body) D = window.top.document; } catch (e) { D = document; }   // dentro do PORTAL ocupa a janela toda
+      if (D.getElementById('gpPreviaCV')) return;
+      function el(tag, css, texto) { var x = D.createElement(tag); if (css) x.style.cssText = css; if (texto != null) x.textContent = texto; return x; }
+      var fundo = el('div', 'position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483000;background:#5f6368;overflow:auto;font-family:Arial,sans-serif;color:#111');
+      fundo.id = 'gpPreviaCV'; fundo.tabIndex = -1;
+      var barra = el('div', 'position:sticky;top:0;z-index:2;background:' + AZUL + ';color:#fff;padding:10px 18px;display:flex;align-items:center;justify-content:space-between;font-size:17px');
+      barra.appendChild(el('b', '', 'Pré-visualização para leitura (ainda não enviado)'));
+      var fechar = el('button', 'background:#fff;color:' + AZUL + ';border:0;border-radius:6px;padding:10px 22px;font:bold 17px Arial,sans-serif;cursor:pointer', 'Fechar');
+      fechar.type = 'button'; barra.appendChild(fechar); fundo.appendChild(barra);
+      var fl = el('div', 'background:#fff;max-width:900px;box-sizing:border-box;margin:20px auto 40px;padding:36px 44px;box-shadow:0 2px 14px rgba(0,0,0,.4);font-size:17px;line-height:1.45');
+      fl.appendChild(el('div', 'font-size:25px;font-weight:bold;text-align:center;color:' + AZUL + ';margin-bottom:14px', 'Confirmação de Vistoria'));
+      var falta = 'color:#c5221f;font-style:italic';
+      function linha(nome, valor, obrig) {
+        var l = el('div', 'display:flex;padding:5px 0;border-bottom:1px solid #e3e3e3');
+        if (nome) l.appendChild(el('div', 'width:235px;flex:none;font-weight:bold;padding-right:12px;box-sizing:border-box', nome));
+        l.appendChild(el('div', 'flex:1;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;' + (!valor && obrig ? falta : ''), valor || (obrig ? 'por preencher' : '-')));
+        fl.appendChild(l);
+      }
+      dados.forEach(function (d) {
+        if (d.t === 'titulo') fl.appendChild(el('div', 'background:#e8edf5;color:' + AZUL + ';font-weight:bold;font-size:18px;padding:7px 10px;margin:24px 0 8px', d.nome));
+        else if (d.t === 'campo') linha(d.nome, d.valor, d.obrig);
+        else if (d.t === 'opcoes') {
+          if (!d.valores.length) linha(d.nome, d.varias ? 'Nenhum elemento assinalado' : '', !d.varias);
+          else linha(d.nome, d.valores.map(function (v) { return (d.varias ? '• ' : '') + v; }).join('\n'));
+        } else if (d.t === 'tabela') {
+          if (!d.linhas.length) { linha(d.nome, 'Sem linhas preenchidas'); return; }
+          var tb = el('table', 'width:100%;border-collapse:collapse;margin:8px 0;font-size:16px'), cab = tb.insertRow();
+          d.linhas[0].forEach(function (c) { cab.appendChild(el('th', 'border:1px solid #bbb;background:#f3f3f3;padding:6px 8px;text-align:left', c.nome)); });
+          d.linhas.forEach(function (l) {
+            var tr = tb.insertRow();
+            l.forEach(function (c) { tr.appendChild(el('td', 'border:1px solid #bbb;padding:6px 8px;vertical-align:top;white-space:pre-wrap;overflow-wrap:anywhere', c.valor || '-')); });
+          });
+          fl.appendChild(tb);
+        } else if (d.t === 'assinatura') {
+          if (!d.canvas) { linha(d.nome, 'por assinar'); return; }
+          linha(d.nome, ' ');
+          var c2 = el('canvas', 'max-width:100%;border:1px solid #ccc;margin:6px 0'); c2.width = d.canvas.width; c2.height = d.canvas.height;
+          c2.getContext('2d').drawImage(d.canvas, 0, 0); fl.appendChild(c2);
+        }
+      });
+      fundo.appendChild(fl);
+      var antes = D.body.style.overflow;
+      function sair() { fundo.remove(); D.body.style.overflow = antes; D.removeEventListener('keydown', tecla, true); }
+      function tecla(ev) { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); sair(); } }
+      fechar.onclick = sair; D.addEventListener('keydown', tecla, true);
+      D.body.style.overflow = 'hidden'; D.body.appendChild(fundo); fundo.focus();
+    }
+    // o botão fica fixo em cima à direita e só existe enquanto houver "ENVIAR CV" (formulário por enviar ou reaberto)
+    setInterval(function () {
+      var ha = !!botaoEnviar();
+      if (ha && !botao) {
+        botao = document.createElement('button'); botao.type = 'button'; botao.id = 'gpLerCV'; botao.textContent = 'Ler antes de assinar';
+        botao.style.cssText = 'position:fixed;right:26px;top:5px;z-index:9000;background:' + AZUL + ';color:#fff;border:0;border-radius:6px;padding:9px 16px;font:bold 14px Arial,sans-serif;cursor:pointer;box-shadow:0 1px 5px rgba(0,0,0,.35)';
+        botao.onclick = function () { try { abrir(); } catch (e) { alert('Não consegui mostrar a pré-visualização: ' + (e && e.message ? e.message : e)); } };
+        document.body.appendChild(botao);
+      } else if (!ha && botao) { botao.remove(); botao = null; }
+    }, 1000);
   }
 
   // ------------------------------------------------------------ 5) links antigos para o portal mobile: abre o processo
