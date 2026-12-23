@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Portal UON: abrir e aceitar processos a partir da folha
 // @namespace    gestao-processos
-// @version      3.16
+// @version      3.17
 // @description  (1) Na pesquisa aberta pelos links da folha, abre logo o processo. (2) Quando a folha confirma uma peritagem (azul), aceita o processo em "Por Confirmar": Aceitar, data e hora, "Perito" e Actualizar. (3) "Ir buscar ao portal": lê "Por Confirmar" e as fichas dos processos novos e manda-os à folha (só leitura). (4) Nos links da folha para o PORTAL principal, abre logo a ficha do processo. (5) "Enviar pelo portal": faz a carta (marcação ou pedido de elementos) a partir do modelo, carrega-a no processo e envia-a por e-mail ao segurado. Se faltar algum dado ou houver dúvida, PARA e diz o que fazer à mão. (6) "Enviar e registar" das mensagens da rota: manda ao Gestor Técnico do processo uma mensagem do PORTAL (Mensagens > Compor) com o assunto pedido pela folha. (7) Botão "E-mail" das mensagens da rota: envia a mensagem por e-mail ao segurado (e-mail da ficha), pelo e-mail normal do PORTAL, sem anexo, e confirma no arquivo. (8) Reabertura na aba PS Encerramento: lê a ficha de um processo que não está na folha (só leitura). (9) Copia também o e-mail do segurado; no "Reforço" envia para o e-mail indicado na folha. (10) Separador "Enviar email" da folha: lê os e-mails do segurado e dos lesados (ficha e CV) e envia o e-mail escrito na folha. (11) Na Confirmação de Vistoria, botão "Ler antes de assinar": mostra o documento em ecrã inteiro para o segurado ler (só leitura).
 // @match        https://sinistros.uon.pt/Portal/*
 // @run-at       document-idle
@@ -1344,6 +1344,186 @@
       });
       return out;
     }
+    // ---- aspeto do documento oficial (modelo "CV Segurado"), em folhas A4 desenhadas na página. Medidas em pontos, tiradas do PDF do PORTAL.
+    // Devolve false (e fica a vista simples) se faltar algum campo esperado, por exemplo na CV do lesado.
+    function dadosOficiais(dados) {
+      var o = { campos: {}, op: {}, linhas: null, ass: {} }, sec = '';
+      dados.forEach(function (d) {
+        if (d.t === 'titulo') { sec = d.nome; return; }
+        var n = d.nome.replace(/\s*:$/, '');
+        if (n === 'Observações') n = /Acordo/i.test(sec) ? 'ObsAcordo' : 'ObsDanos';
+        if (d.t === 'campo') o.campos[n] = d;
+        else if (d.t === 'opcoes') o.op[n || 'Elementos'] = d;
+        else if (d.t === 'tabela') o.linhas = d.linhas;
+        else if (d.t === 'assinatura') o.ass[/Segurado/i.test(n) ? 'seg' : 'per'] = d;
+      });
+      var precisa = ['Seguradora', 'Interlocutor Vistoria', 'Refª UON', 'Segurado', 'Apólice', 'Data início apólice', 'Ramo', 'Local de Risco', 'Localidade', 'Cód. Postal', 'Concelho',
+        'Tipo Ocorrência', 'Data da Ocorrência', 'NIF', 'IBAN', 'Refª Seguradora', 'Perito Interveniente', 'E-mail Segurado', 'Contacto do Segurado', 'Origem | Causa', 'Depoimento Segurado', 'Outros', 'ObsDanos', 'ObsAcordo'];
+      var ok = precisa.every(function (k) { return o.campos[k]; }) && o.op.Elementos && o.op['Tipo de Acordo'] && o.op['Autorização'] && o.linhas && o.ass.seg && o.ass.per;
+      return ok ? o : null;
+    }
+    function camposOcultos() {   // data marcada e telemóvel do perito: vão no documento, mas não se veem no formulário
+      var r = { data: '', tel: '' };
+      try {
+        var e = lista(document, '*').filter(function (x) { return x.__vue__; })[0], fila = e ? [e.__vue__.$root] : [], v;
+        while ((v = fila.shift())) {
+          if (v.listDynamicFields && v.formData) {
+            v.listDynamicFields.forEach(function (f) {
+              if (f.Name === 'HoraAgendamentoPeritagem') r.data = dataIso(f.Value);
+              if (f.Name === 'ContactodoPerito') r.tel = limpo(f.Value);
+            });
+            break;
+          }
+          fila = fila.concat(v.$children || []);
+        }
+      } catch (x) {}
+      return r;
+    }
+    function dataIso(s) {
+      s = String(s || ''); var m = /(\d{4})-(\d{2})-(\d{2})/.exec(s); if (m) return m[0];
+      m = /(\d{2})[\/-](\d{2})[\/-](\d{4})/.exec(s); return m ? m[3] + '-' + m[2] + '-' + m[1] : '';
+    }
+    function numero(s) {
+      s = String(s || '').replace(/[€\s\u00a0]/g, ''); if (!s) return null;
+      if (/^-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(s)) s = s.replace(/\./g, '');
+      s = s.replace(',', '.'); return /^-?\d+(\.\d+)?$/.test(s) ? +s : NaN;
+    }
+    function euros(n) { var p = n.toFixed(2).split('.'); return p[0].replace(/\B(?=(\d{3})+$)/g, ' ') + ',' + p[1] + ' €'; }
+    function desenharOficial(D, sitio, dados) {
+      var o = dadosOficiais(dados); if (!o) return false;
+      var AZ = '#003366', CZ = '#808080', LIN = '#c0c0c0', esc = camposOcultos(), pags = [], pg;
+      var PONTOS = 'radial-gradient(circle at 25% 25%, #c4c4c4 0.45pt, transparent 0.5pt) 0 0/3pt 3pt', RISCAS = 'repeating-linear-gradient(135deg,#c9c9c9 0,#c9c9c9 0.5pt,#f4f4f4 0.5pt,#f4f4f4 1.6pt)';
+      function cx(x, y, w, h, css) { var e = D.createElement('div'); e.style.cssText = 'position:absolute;left:' + x + 'pt;top:' + y + 'pt;width:' + w + 'pt;height:' + h + 'pt;box-sizing:border-box;' + (css || ''); pg.appendChild(e); return e; }
+      // texto: base = linha de base da 1.ª linha; devolve a altura ocupada
+      function tx(x, base, w, s, t, css, passo) {
+        var L = passo || 11.63, e = cx(x, base - ((L - 1.207 * s) / 2 + s), w, 0, 'height:auto;font-size:' + s + 'pt;line-height:' + L + 'pt;white-space:pre-wrap;overflow-wrap:anywhere;' + (css || ''));
+        e.textContent = t; return e.offsetHeight * 0.75;
+      }
+      function rot(xd, base, t) { tx(xd - 180, base, 180, 9.1, t, 'text-align:right;color:' + AZ); }
+      function val(x, base, w, k, s, iso) {   // campo de uma linha: encolhe até caber
+        var c = typeof k === 'string' ? o.campos[k] : k, v = iso ? dataIso(c.valor) || c.valor : c.valor, falta = !v && c.obrig;
+        cx(x + 1, base - 9.2, w, 11.4, 'background:' + PONTOS);
+        var e = cx(x, base - 9.6, w, 12, 'font-size:' + (s || 9.5) + 'pt;line-height:12pt;white-space:nowrap;overflow:hidden;' + (falta ? 'color:#c5221f;font-style:italic' : ''));
+        e.textContent = falta ? 'por preencher' : v;
+        for (var z = s || 9.5; e.scrollWidth > e.clientWidth + 1 && z > 5; z -= 0.3) e.style.fontSize = z + 'pt';
+      }
+      function secao(x, base, t, topo, fim) {
+        tx(x, base, 400, 9.5, t, 'font-weight:bold;color:' + CZ);
+        cx(76.5, topo, 447, 0, 'border-top:0.7pt solid ' + LIN); cx(522.8, topo, 0.7, fim - topo, 'border-right:0.7pt solid ' + LIN);
+      }
+      function pagina() {
+        pg = D.createElement('div'); pg.style.cssText = 'position:relative;width:595.4pt;height:841.7pt;margin:0 auto 14pt;background:#fff;box-shadow:0 2px 14px rgba(0,0,0,.4);font-family:Tahoma,Verdana,Arial,sans-serif;color:#000;overflow:hidden';
+        sitio.appendChild(pg); pags.push({ e: pg, h: 841.7 });
+        var i = D.createElement('img'); i.src = 'data:image/jpeg;base64,' + GP_LOGO; i.style.cssText = 'position:absolute;left:438pt;top:37pt;width:111pt'; pg.appendChild(i);
+      }
+      function fimPagina(y) { var p = pags[pags.length - 1]; if (y + 75 > p.h) { p.h = y + 75; p.e.style.height = p.h + 'pt'; } }   // texto muito comprido: a folha cresce, nada fica cortado
+
+      // --- folha 1
+      pagina();
+      tx(300, 92.1, 215.5, 7.3, 'Departamento de Regularização de Sinistros', 'text-align:right;color:' + CZ);
+      tx(300, 122.2, 214.5, 12.8, 'Confirmação de Vistoria', 'text-align:right;font-weight:bold;color:' + AZ, 16);
+      secao(77.3, 173.4, '1 - Identificação Processo', 180, 353.5);
+      rot(194.4, 196, 'Seguradora:'); val(201.3, 196, 317, 'Seguradora');
+      rot(194.4, 209.7, 'Interlocutor Vistoria:'); val(201.3, 209.7, 158, 'Interlocutor Vistoria'); rot(431, 209.7, 'Ref.ª Processo:'); val(438, 209.7, 80, 'Refª UON', 8.9);
+      rot(194.4, 223.4, 'Segurado:'); val(201.3, 223.4, 317, 'Segurado');
+      rot(194.4, 237, 'Apólice:'); val(201.3, 237, 80, 'Apólice', 8.9); rot(336, 237, 'Data Início:'); val(343, 237, 56, 'Data início apólice', 9.5, true); rot(431, 237, 'Ramo:'); val(438, 237, 80, 'Ramo', 8.9);
+      rot(194.4, 250.7, 'Local de Risco:'); val(201.3, 250.7, 317, 'Local de Risco');
+      rot(194.4, 265.1, 'Localidade:'); val(201.3, 265.1, 141, 'Localidade');
+      rot(194.4, 278.1, 'Codigo Postal:'); val(201.3, 278.1, 51, 'Cód. Postal'); rot(364, 278.1, 'Concelho:'); val(371, 278.1, 147, 'Concelho');
+      rot(194.4, 292.5, 'Tipo de Ocorrência:'); val(201.3, 292.5, 141, 'Tipo Ocorrência', 8.9); rot(364, 292.5, 'NIF:'); val(371, 292.5, 147, 'NIF', 8.9);
+      rot(194.4, 306.2, 'Data da Ocorrência:'); val(201.3, 306.2, 80, 'Data da Ocorrência', 9.5, true); rot(364, 306.2, 'IBAN:'); val(371, 306.2, 147, 'IBAN');
+      rot(194.4, 318.5, 'Data da Primeira Vistoria:'); val(201.3, 318.5, 80, { valor: esc.data }); rot(364, 318.5, 'Ref.ª Seguradora:'); val(371, 318.5, 147, 'Refª Seguradora', 8.9);
+      rot(194.4, 332.2, 'Perito Interveniente:'); val(201.3, 332.2, 136, 'Perito Interveniente'); rot(431, 332.2, 'Contacto do Perito:'); val(438, 332.2, 80, { valor: esc.tel });
+      rot(194.4, 346.5, 'Contacto do Segurado:'); val(201.3, 346.5, 80, 'Contacto do Segurado', 8.9); rot(364, 346.5, 'Email:'); val(371, 346.5, 147, 'E-mail Segurado', 8.9);
+      function caixaTexto(x, topo, w, min, t, s, obrig) {   // caixa sombreada que cresce com o texto; devolve o fundo
+        var f = cx(x - 1, topo, w + 2, min, 'background:' + PONTOS), h = tx(x, topo + 11, w, s, t || (obrig ? 'por preencher' : ''), !t && obrig ? 'color:#c5221f;font-style:italic' : '');
+        var alt = Math.max(min, h + 6); f.style.height = alt + 'pt'; return topo + alt;
+      }
+      var y = 399, oc = o.campos['Origem | Causa'], ds = o.campos['Depoimento Segurado'];
+      rot(194.4, 408.9, 'Origem  |  Causa:'); var f1 = caixaTexto(203, 398.4 + 1, 314, 67, oc.valor, 9.1, oc.obrig);
+      var t2 = f1 + 12.2; rot(194.4, t2 + 9.3, 'Depoimento Segurado:'); var f2 = caixaTexto(203, t2, 314, 100, ds.valor, 9.5, ds.obrig);
+      secao(77.3, 389.7, '2  -  Características da Ocorrência', y, f2); fimPagina(f2);
+
+      // --- folha 2: verbas (uma tabela por verba, pela ordem em que aparecem), elementos, acordo
+      pagina();
+      var grupos = [];
+      function cel(l, n) { var c = l.filter(function (x) { return x.nome.indexOf(n) === 0; })[0]; return c ? c.valor : ''; }
+      o.linhas.forEach(function (l) {
+        var v = cel(l, 'Verba'), g = grupos.filter(function (x) { return x.v === v; })[0];
+        if (!g) grupos.push(g = { v: v, l: [] }); g.l.push(l);
+      });
+      if (!grupos.length) grupos.push({ v: '', l: [] });
+      y = 116.9;
+      grupos.forEach(function (g) {
+        tx(77.3, y, 40, 9.5, 'Verba:'); tx(117.9, y, 390, 9.5, g.v);
+        [[71.3, 28.2, 'Qt'], [99.5, 18.3, 'Uni'], [117.8, 316, 'Descrição'], [438.5, 56.5, 'Apurado']].forEach(function (c) {
+          cx(c[0], y + 10.2, c[1], 11.8, 'background:' + RISCAS); tx(c[0], y + 17.7 + 1.6, c[1], 9.5, c[2], 'text-align:center;font-weight:bold;color:' + AZ);
+        });
+        var t = y + 25.1, soma = 0, ha = false, mau = false;
+        g.l.forEach(function (l) {
+          var a = cel(l, 'Apurado'), n = numero(a), h = tx(119.4, t + 8.4, 312, 8.9, cel(l, 'Descrição'), '', 11), alt = Math.max(11, h);
+          if (n != null) { if (isNaN(n)) mau = true; else { soma += n; ha = ha || n !== 0; } }
+          [[71.3, 28.2, cel(l, 'Qt'), 'center'], [99.5, 18.3, cel(l, 'Uni'), 'center'], [117.8, 316, '', 'left'], [438.5, 56.5, n == null || n === 0 ? '' : isNaN(n) ? a : euros(n), 'right']].forEach(function (c) {
+            cx(c[0], t, c[1] + 0.5, alt + 0.5, 'border:0.5pt solid ' + LIN); tx(c[0], t + 8.4, c[1] - 1.5, c[3] === 'right' ? 8.6 : 8.9, c[2], 'text-align:' + c[3], 11);
+          });
+          t += alt;
+        });
+        t += 4.8;
+        cx(174, t, 260, 12, 'background:' + RISCAS); tx(174, t + 9.7, 260, 9.5, 'TOTAL', 'text-align:center;font-weight:bold;color:' + AZ);
+        cx(438.5, t, 57, 12.6, 'border:0.5pt solid ' + LIN); tx(438.5, t + 9.7, 55, 9.1, ha && !mau ? euros(soma) : '', 'text-align:right');
+        y = t + 45.8;
+      });
+      var fimT = y - 45.8 + 37;
+      var obsD = o.campos.ObsDanos.valor;
+      if (obsD) { tx(77.3, fimT - 10, 90, 9.5, 'Observações:', 'color:' + AZ); fimT = caixaTexto(170, fimT - 21, 347, 45, obsD, 9.5) + 4; }
+      secao(77.3, 99.8, '3 - Levantamento/Apuramento dos danos', 102.7, fimT);
+      var num = 4, elem = o.op.Elementos.valores.join('; '), outros = o.campos.Outros.valor, ref = limpo(o.campos['Refª UON'].valor), topo, h;
+      y = fimT + 24;
+      if (elem || outros) {
+        topo = y + 6.4;
+        h = tx(77.3, y + 18, 435, 9.1, 'No seguimento da vistoria realizada agradecemos que nos sejam disponibilizados os seguintes elementos / documentos indispensáveis à regularização conclusiva do processo, a serem enviados preferencialmente por e-mail - patrimoniais@uongroup.com, com indicação da refª do processo -  ' + ref, 'text-align:justify');
+        var fe = caixaTexto(77.3, topo + 16.5 + h, 440, 50, elem + '; ' + outros, 9.5);
+        secao(83.9, y, num + '     - Pedido de Elementos', topo, fe); num++; y = fe + 24;
+      }
+      var ac = o.op['Tipo de Acordo'].valores[0] || '';
+      if (ac) {
+        topo = y + 6.4;
+        var TXT = /Valores/i.test(ac) ? 'O segurado manifesta o seu acordo relativamente ao apuramento do valor dos danos resultantes do sinistro, conforme descrito no(s) quadro(s) acima. O acordo obtido reporta-se exclusivamente ao valor dos danos resultantes do sinistro, estando este valor sujeito à ponderação de pressupostos contratuais inerentes à apólice vigente como sejam o enquadramento do sinistro, as exclusões das garantias, a insuficiência de capitais seguros, ou a existência de limites e/ou franquias. A decisão sobre o participado cabe inteiramente à Gestão de Sinistros da Seguradora'
+          : /Quantidades/i.test(ac) ? 'O segurado manifesta o seu acordo relativamente à tipologia e quantificação dos danos resultantes do sinistro, conforme descrito no(s) quadro(s) acima.\nRecolhidos os elementos e concluído o Relatório de Peritagem os mesmos serão remetidos à Área de Sinistros da Seguradora, para análise e ponderação dos pressupostos contratuais inerentes à apólice vigente, como sejam, o enquadramento do sinistro, as exclusões das garantias, a insuficiência de capitais seguros, ou a existência de limites e/ou franquias. A decisão sobre o participado cabe inteiramente à Gestão de Sinistros da Seguradora.'
+          : /Exclus/i.test(ac) ? 'O Segurado foi informado da exclusão do sinistro tendo manifestado compreensão.' : ac;
+        h = tx(77.3, y + 18, 435, 9.1, TXT, 'text-align:justify');
+        var fa = topo + 10 + h, oa = o.campos.ObsAcordo.valor;
+        if (oa) { tx(77.3, fa + 27.4, 90, 9.5, 'Observações:', 'color:' + AZ); fa = caixaTexto(170, fa + 17, 347, 45, oa, 9.5); }
+        secao(83.9, y, num + '     - Acordo de Vistoria', topo, fa); num++; y = fa + 24;
+      } else cx(76.5, y - 10, 447, 0, 'border-top:0.7pt solid ' + LIN);
+      fimPagina(y - 24);
+
+      // --- folha 3: proteção de dados, data e assinaturas
+      pagina();
+      secao(83.9, 88.8, num + '    -  Regulamento de Protecção de Dados', 91.6, 386);
+      tx(77.3, 106.8, 436, 9.1, 'Autorizo que os dados pessoais, incluindo dados sensíveis que constam na Confirmação de Vistoria, sejam utilizados com vista à realização da Peritagem por parte da UON, na qualidade de subcontratada da ' + o.campos.Seguradora.valor + ', Responsável pelo Tratamento de Dados no termos do Regulamento Geral de Protecção de Dados 2016/679 e da Legislação aplicável.\nAconselhamos que leia atentamente a Política de Privacidade em http://www.uongroup.com.\nSe não for dado consentimento, os seus dados pessoais, incluindo dados sensíveis, não poderão ser objecto de tratamento o que impedirá a instrução e/ou regularização do processo acima identificado.', 'text-align:justify');
+      var sim = o.op['Autorização'].valores.length > 0;
+      tx(152, 205, 45, 9.5, 'Autorizo:'); cx(202, 195.6, 24, 11.5, 'border:0.7pt solid #000;text-align:center;font-size:7.6pt;line-height:10pt').textContent = sim ? 'X' : '';
+      tx(298, 205, 62, 9.5, 'Não Autorizo:'); cx(371, 195.6, 29, 11.5, 'border:0.7pt solid #000;text-align:center;font-size:7.6pt;line-height:10pt').textContent = sim ? '' : 'X';
+      var hj = new Date(), MES = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
+      tx(300, 239, 205, 9.5, 'Data, ' + hj.getDate() + ' de ' + MES[hj.getMonth()] + ' de ' + hj.getFullYear(), 'text-align:right');
+      [[o.ass.seg, 108, 'Segurado / Interlocutor'], [o.ass.per, 310, 'Perito Interveniente']].forEach(function (a) {
+        if (a[0].canvas) {
+          var c = D.createElement('canvas'); c.width = a[0].canvas.width; c.height = a[0].canvas.height; c.getContext('2d').drawImage(a[0].canvas, 0, 0);
+          c.style.cssText = 'position:absolute;left:' + a[1] + 'pt;top:253pt;width:185pt;height:88pt'; pg.appendChild(c);
+        } else tx(a[1], 305, 185, 11, 'por assinar', 'text-align:center;color:#c5221f;font-style:italic');
+        tx(a[1], 383.5, 185, 9.5, a[2], 'text-align:center;color:' + CZ);
+      });
+      cx(76.5, 397, 447, 0, 'border-top:0.7pt solid ' + LIN); cx(522.8, 397, 0.7, 59, 'border-right:0.7pt solid ' + LIN);
+      tx(78, 412, 440, 6.4, '1. A metodologia, forma, formato e apresentação do presente relatório constituem matéria confidencial e propriedade intelectual da UON Consulting, S.A., sendo as informações nele contidas destinadas ao uso da Seguradora, com os fins que achar conveniente.\n\nA metodologia, forma, formato e apresentação estão legalmente protegidos, pelo que a sua cópia ou divulgação a terceiros estranhos à UON Consulting, S.A. e à Seguradora é absolutamente proíbida, constitui violação de direito da propriedade intelectual e como tal será tratada à face da lei.', 'text-align:justify;color:' + CZ, 8.2);
+      tx(420, 463, 89, 6.6, 'PAT-LD-25', 'text-align:right;color:' + CZ);
+      pags.forEach(function (p, i) {
+        pg = p.e;
+        var r = D.createElement('img'); r.src = 'data:image/jpeg;base64,' + GP_RODAPE; r.style.cssText = 'position:absolute;left:62pt;top:' + (p.h - 63) + 'pt;width:395pt'; pg.appendChild(r);
+        tx(400, p.h - 18.5, 133, 10, 'pág. ' + (i + 1) + ' de ' + pags.length, 'text-align:right;font-family:Verdana,sans-serif');
+      });
+      return true;
+    }
     function abrir() {
       var dados = lerFormulario(), D = document;
       try { if (window.top !== window && window.top.document.body) D = window.top.document; } catch (e) { D = document; }   // dentro do PORTAL ocupa a janela toda
@@ -1386,12 +1566,16 @@
           c2.getContext('2d').drawImage(d.canvas, 0, 0); fl.appendChild(c2);
         }
       });
-      fundo.appendChild(fl);
       var antes = D.body.style.overflow;
       function sair() { fundo.remove(); D.body.style.overflow = antes; D.removeEventListener('keydown', tecla, true); }
       function tecla(ev) { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); sair(); } }
       fechar.onclick = sair; D.addEventListener('keydown', tecla, true);
-      D.body.style.overflow = 'hidden'; D.body.appendChild(fundo); fundo.focus();
+      D.body.style.overflow = 'hidden'; D.body.appendChild(fundo);
+      // primeiro o aspeto oficial; se não der (outro formulário, campo novo ou erro), a vista simples
+      var folhas = el('div', 'padding:16px 0 30px'), oficial = false; fundo.appendChild(folhas);
+      try { oficial = desenharOficial(D, folhas, dados); } catch (e) { oficial = false; }
+      if (oficial) folhas.style.zoom = Math.max(1, Math.min(1.5, (fundo.clientWidth - 40) / 794)); else { folhas.remove(); fundo.appendChild(fl); }
+      fundo.focus();
     }
     // o botão fica fixo em cima à direita e só existe enquanto houver "ENVIAR CV" (formulário por enviar ou reaberto)
     setInterval(function () {
